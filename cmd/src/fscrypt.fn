@@ -1,0 +1,73 @@
+package main
+
+import keysettings
+import linux
+import std.bytes
+import texts
+
+fn diagnostic(line String) void {
+    if !keysettings.DebugDiagnostics() return
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.AppendFlag()
+    const path = keysettings.StateDir() + "/.dbg-crown"
+    const descriptor = linux.OpenFile(path, flags, 384) else {
+        return
+    }
+    // Diagnostics are best effort.
+    discard linux.WriteAll(descriptor, bytes.FromText(line))
+    linux.CloseDescriptor(descriptor)
+}
+
+fn openable(directory String) bool {
+    const flags = linux.ReadOnlyFlag() | linux.DirectoryFlag()
+    const descriptor = linux.OpenFile(directory, flags, 0) else {
+        return false
+    }
+    linux.CloseDescriptor(descriptor)
+    true
+}
+
+// Encrypts the empty home under the CE key: the key goes into the file
+// system and the directory gets a version 2 policy.
+fn setFscryptPolicy(home String, sealed bytes.Bytes) Result<void, Exit> {
+    if !keysettings.EnforceFscrypt() {
+        note("enforce_fscrypt=false (dev build) -- skipping fscrypt policy")
+        return .Ok
+    }
+    if !openable(home) return .Err(die("cannot open home dir"))
+    const identifier = linux.AddEncryptionKey(home, sealed) else {
+        return .Err(die("fscrypt add-key failed"))
+    }
+    diagnostic(
+        "provision policy-id=" + texts.Hex(identifier) + " homefd-ok\n"
+    )
+    match linux.SetEncryptionPolicy(home, identifier) {
+        Ok: .Ok
+        Err(_): .Err(
+            die(
+                "fscrypt set-policy failed (home must be EMPTY: run " +
+                "before populating skel)"
+            )
+        )
+    }
+}
+
+// Adds the key to the file system holding `directory`, so directories
+// already carrying its policy become readable.
+fn addFscryptKey(directory String, sealed bytes.Bytes) bool {
+    if !openable(directory) return false
+    match linux.AddEncryptionKey(directory, sealed) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+// Sets the policy on a directory when it is there and empty; false
+// otherwise, never failing the caller.
+fn setPolicyBestEffort(directory String, sealed bytes.Bytes) bool {
+    if !openable(directory) return false
+    const identifier = linux.AddEncryptionKey(directory, sealed) else {
+        return false
+    }
+    succeeded(linux.SetEncryptionPolicy(directory, identifier))
+}

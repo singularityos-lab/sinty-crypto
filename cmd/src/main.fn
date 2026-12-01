@@ -1,0 +1,120 @@
+package main
+
+import keysettings
+import linux
+import std.io
+import std.text
+import texts
+
+fn usage() String {
+    "usage: sintykey <tier|provision|provision-device|unlock-device|" +
+        "change-pin|verify-pin|unseal|recover|unwrap-recovery|mkdirs|" +
+        "lock-state|verity-state|wipe-var|set-unlock|set-lock|" +
+        "disable-verity|enable-verity|unlock-bootloader|lock-bootloader|" +
+        "security-keys|add-security-key|remove-security-key> [flags]"
+}
+
+fn dispatchSystem(
+    command String,
+    arguments texts.List
+) Result<Result<i32, Exit>, Absent> {
+    if command == "tier" return .Ok(tier(arguments))
+    if command == "mkdirs" return .Ok(makeDirectories())
+    if command == "lock-state" return .Ok(lockState())
+    if command == "verity-state" return .Ok(verityState())
+    if command == "wipe-var" return .Ok(wipeVar())
+    .Err(.Nothing)
+}
+
+fn dispatchToggles(
+    command String,
+    arguments texts.List
+) Result<Result<i32, Exit>, Absent> {
+    if command == "set-unlock" return .Ok(simple("lock-unlock"))
+    if command == "set-lock" return .Ok(simple("lock-relock"))
+    if command == "disable-verity" return .Ok(simple("verity-set-off"))
+    if command == "enable-verity" return .Ok(simple("verity-set-on"))
+    if command == "unlock-bootloader" return .Ok(unlockBootloader(arguments))
+    if command == "lock-bootloader" return .Ok(lockBootloader(arguments))
+    .Err(.Nothing)
+}
+
+fn dispatchKeys(
+    command String,
+    arguments texts.List
+) Result<Result<i32, Exit>, Absent> {
+    if command == "provision" return .Ok(provision(arguments))
+    if command == "provision-device" return .Ok(provisionDevice())
+    if command == "unlock-device" return .Ok(unlockDevice(arguments))
+    if command == "change-pin" return .Ok(changePIN(arguments))
+    if command == "verify-pin" return .Ok(verifyPIN(arguments))
+    if command == "unseal" return .Ok(unseal(arguments))
+    .Err(.Nothing)
+}
+
+fn dispatchRecovery(
+    command String,
+    arguments texts.List
+) Result<Result<i32, Exit>, Absent> {
+    if command == "recover" return .Ok(recover(arguments))
+    if command == "unwrap-recovery" return .Ok(unwrapRecovery(arguments))
+    if command == "security-keys" return .Ok(securityKeys(arguments))
+    if command == "add-security-key" return .Ok(addSecurityKey(arguments))
+    if command == "remove-security-key" {
+        return .Ok(removeSecurityKey(arguments))
+    }
+    .Err(.Nothing)
+}
+
+fn run(arguments texts.List) Result<i32, Exit> {
+    if keysettings.SealPCRs() != "" {
+        // The helper then seals to the PIN alone, as with an empty list.
+        discard linux.SetEnvironment(
+            "SINTYKEY_SEAL_PCRS",
+            keysettings.SealPCRs()
+        )
+    }
+    if arguments.Len() < 1 return .Err(die(usage()))
+    const command = arguments.At(0)
+    match dispatchSystem(command, arguments) {
+        Ok(result): {
+            return result
+        }
+        Err(_): {}
+    }
+    match dispatchToggles(command, arguments) {
+        Ok(result): {
+            return result
+        }
+        Err(_): {}
+    }
+    match dispatchKeys(command, arguments) {
+        Ok(result): {
+            return result
+        }
+        Err(_): {}
+    }
+    match dispatchRecovery(command, arguments) {
+        Ok(result): {
+            return result
+        }
+        Err(_): {}
+    }
+    .Err(die("unknown subcommand"))
+}
+
+fn main(arguments [String]) i32 {
+    var list = texts.NewList()
+    for value in arguments {
+        if list.Len() >= 31 break
+        list.Append(text.Copy(value))
+    }
+    match run(list) {
+        Ok(code): code
+        Err(problem): {
+            // Standard error carries only diagnostics.
+            discard io.WriteStderrText("sintykey: " + problem.Message + "\n")
+            problem.Code
+        }
+    }
+}

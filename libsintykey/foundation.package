@@ -1,0 +1,11 @@
+format foundation.package/v1
+name libsintykey
+version 1.0.0
+language 1
+fcs strict
+source src
+native_library c
+native_name sintykey
+native_soversion 1
+native_link crypto target linux
+dependency sinty.key 1.0.0 path ../core

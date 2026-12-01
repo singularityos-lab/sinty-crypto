@@ -1,7 +1,8 @@
 # sintykey-tpm: the TPM 2.0 backend
 
-A native Zig backend over libtss2 ESYS: no shell, no tpm2-tools subprocess, no
-PATH lookup in a root-run seal path. It seals the encryption key under the PIN in
+It speaks TPM 2.0 commands itself, through the Foundation `tpm2` package: no
+TSS library, no shell, no tpm2-tools subprocess, no PATH lookup in a root-run
+seal path. It seals the encryption key under the PIN in
 a sealed keyedhash object, and the TPM's dictionary-attack lockout throttles wrong
 PINs. It works against swtpm in a VM and a discrete or Pluton TPM on hardware, so
 the whole PIN path is testable without real hardware. sintykey execs it by
@@ -34,22 +35,21 @@ at once; they are only ever incremented. The Sinty Key service uses them to
 refuse older copies of a Key.
 
 The sealed object lives under a persistent ECC storage primary at `0x81000001`.
-The pub/priv blobs are marshalled with `Tss2_MU` and written 0600; the key never
-leaves the TPM in the clear.
+The pub/priv blobs are the TPM2B structures as the TSS stores them, written
+0600; the key never leaves the TPM in the clear.
 
 ## TCTI
 
-The transport is chosen by `SINTYKEY_TCTI` (tctildr syntax):
-`swtpm:host=127.0.0.1,port=2321` in a VM, `device:/dev/tpmrm0` on hardware. Unset
-uses the tctildr default. The build links `tss2-esys`, `tss2-mu`, `tss2-rc` and
-`tss2-tctildr` (Debian: `libtss2-dev`).
+The transport is chosen by `SINTYKEY_TCTI` in TCTI syntax:
+`swtpm:host=127.0.0.1,port=2321` in a VM, `device:/dev/tpmrm0` on hardware.
+Unset, the helper opens `/dev/tpmrm0`, then `/dev/tpm0`.
 
 ## PCR binding
 
-With the `seal-pcrs` build option the sealed key is also bound to the measured
-boot state via PolicyPCR: unsealing then requires both the correct PIN and a
-genuine measured boot, so extracting the disk and booting a tampered OS cannot
-unseal it.
+With PCRs listed in `SealPCRs` in `settings/` the sealed key is also bound to
+the measured boot state via PolicyPCR: unsealing then requires both the correct
+PIN and a genuine measured boot, so extracting the disk and booting a tampered
+OS cannot unseal it.
 
 ## Bootloader lock bit (hardware-anchored, TPM NV)
 

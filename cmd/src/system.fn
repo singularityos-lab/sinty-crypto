@@ -1,0 +1,302 @@
+package main
+
+import keysettings
+import linux
+import std.fs
+import std.text
+import texts
+
+// Creates a directory without a shell and fails closed: the mode and,
+// for root-only directories, the owner are set on a descriptor opened
+// without following links.
+fn secureDirectory(path String, mode u32, rootOnly bool) bool {
+    // The directory may already be there; it is checked right below.
+    discard linux.MakeDirectory(path, mode & 511)
+    const flags = linux.ReadOnlyFlag() | linux.DirectoryFlag() |
+        linux.NoFollowFlag()
+    const descriptor = linux.OpenFile(path, flags, 0) else {
+        return false
+    }
+    var fine = succeeded(linux.ChangeDescriptorMode(descriptor, mode))
+    if fine && rootOnly {
+        fine = succeeded(linux.ChangeDescriptorOwner(descriptor, 0, 0))
+    }
+    linux.CloseDescriptor(descriptor)
+    fine
+}
+
+// Creates the early-boot runtime directories: /run/sinty 1777 and
+// /run/sintykey 0700 root:root.
+fn makeDirectories() Result<i32, Exit> {
+    if !secureDirectory("/run/sinty", 1023, false) {
+        return .Err(die("mkdirs: /run/sinty"))
+    }
+    if !secureDirectory("/run/sintykey", 448, true) {
+        return .Err(die("mkdirs: /run/sintykey"))
+    }
+    .Ok(0)
+}
+
+// What a captured run of the TPM helper said; Fine only for exit status
+// 0.
+struct Answer {
+    // Tells whether the helper exited with status 0.
+    Fine bool
+    // Holds what it printed.
+    Output String
+}
+
+fn ask(command String) Answer {
+    const read = helped(words(command), true)
+    Answer { Fine = read.Code == 0 Output = text.Copy(read.Output) }
+}
+
+fn wiped(name String) bool {
+    text.EndsWith(name, ".priv") || text.EndsWith(name, ".pub") ||
+        text.EndsWith(name, ".soft") || text.EndsWith(name, ".recovery") ||
+        text.EndsWith(name, ".key")
+}
+
+fn syncDirectory(path String) bool {
+    const flags = linux.ReadOnlyFlag() | linux.DirectoryFlag()
+    const descriptor = linux.OpenFile(path, flags, 0) else {
+        return false
+    }
+    const synced = succeeded(linux.SyncDescriptor(descriptor))
+    linux.CloseDescriptor(descriptor)
+    synced
+}
+
+// Discards all key custody: the sealed, software, device and recovery
+// blobs, so every encrypted home and /var stay unreadable for good.
+// Returns how many files went, or none when a removal failed.
+fn wipeKeys() Result<u64, Absent> {
+    const opened = fs.OpenDir(keysettings.StateDir()) else {
+        return .Err(.Nothing)
+    }
+    var reader = opened
+    var removed u64 = 0
+    while true {
+        const next = reader.Next() else {
+            return .Err(.Nothing)
+        }
+        match next {
+            Some(name): {
+                if wiped(name) {
+                    if !remove(stateFile(name)) return .Err(.Nothing)
+                    removed += 1
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+    if !syncDirectory(keysettings.StateDir()) return .Err(.Nothing)
+    dropVerifiers()
+    .Ok(removed)
+}
+
+fn wipeAndSay() Result<void, Exit> {
+    const removed = wipeKeys() else {
+        return .Err(die("key-custody wipe failed"))
+    }
+    note("wiped " + decimal(removed) + " key artifact(s)")
+    .Ok
+}
+
+fn lockedAnswer() String {
+    "locked=true\nunlock_count=0\n"
+}
+
+// Prints the hardware lock bit as locked=, unlock_count=; when no TPM
+// answers it says locked and fails with status 2.
+fn lockState() Result<i32, Exit> {
+    const read = ask("lock-read")
+    if !read.Fine {
+        say(lockedAnswer())
+        return .Ok(2)
+    }
+    var locked = "true"
+    if text.Contains(read.Output, "state=unlocked") {
+        locked = "false"
+    }
+    var count = "0"
+    match text.Find(read.Output, "unlocks=") {
+        Some(at): {
+            const rest = texts.Slice(
+                read.Output,
+                at + 8,
+                text.ByteLen(read.Output)
+            )
+            var end = text.ByteLen(rest)
+            match text.Find(rest, " ") {
+                Some(space): {
+                    end = space
+                }
+                None: {}
+            }
+            if end > 0 {
+                count = texts.Slice(rest, 0, end)
+            }
+        }
+        None: {}
+    }
+    say("locked=" + locked + "\nunlock_count=" + count + "\n")
+    .Ok(0)
+}
+
+// Prints the dm-verity policy kept in the TPM, on unless it says off.
+fn verityState() Result<i32, Exit> {
+    const read = ask("verity-read")
+    if read.Fine && text.Contains(read.Output, "verity=off") {
+        say("verity=off\n")
+        return .Ok(0)
+    }
+    say("verity=on\n")
+    .Ok(0)
+}
+
+fn wipeVar() Result<i32, Exit> {
+    match wipeAndSay() {
+        Ok: .Ok(0)
+        Err(problem): .Err(problem)
+    }
+}
+
+fn simple(command String) Result<i32, Exit> {
+    if tpmSucceeds(command) return .Ok(0)
+    .Ok(1)
+}
+
+fn step(command String, message String) Result<void, Exit> {
+    if tpmSucceeds(command) return .Ok
+    .Err(die(message))
+}
+
+fn confirmWipe(arguments texts.List, command String) Result<void, Exit> {
+    if !hasFlag(arguments, "--confirm") {
+        return .Err(die(command + " wipes ALL data -- re-run with --confirm"))
+    }
+    if !ask("lock-read").Fine {
+        return .Err(
+            die(
+                "the bootloader lock is kept in the TPM and no TPM " +
+                "answered -- nothing was wiped"
+            )
+        )
+    }
+    wipeAndSay()
+}
+
+// The TPM steps of a bootloader lock change, with the message each one
+// fails with.
+struct Change {
+    // Names the subcommand, for its messages.
+    Command String
+    // Names the first TPM step.
+    First String
+    // Holds the message when it fails.
+    FirstFailure String
+    // Names the second TPM step.
+    Second String
+    // Holds the message when it fails.
+    SecondFailure String
+    // Holds the message once both are done.
+    Done String
+}
+
+fn changeBootloader(arguments texts.List, change Change) Result<i32, Exit> {
+    match confirmWipe(arguments, change.Command) {
+        Ok: {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    match step(change.First, change.FirstFailure) {
+        Ok: {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    match step(change.Second, change.SecondFailure) {
+        Ok: {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    note(change.Done)
+    .Ok(0)
+}
+
+// Wipes the keys, turns verity off and unlocks the bootloader.
+fn unlockBootloader(arguments texts.List) Result<i32, Exit> {
+    changeBootloader(
+        arguments,
+        Change {
+        Command = "unlock-bootloader"
+        First = "verity-set-off"
+        FirstFailure = "TPM verity toggle set-off failed"
+        Second = "lock-unlock"
+        SecondFailure = "TPM lock bit set-unlocked failed"
+        Done = "bootloader UNLOCKED (verity off at next boot)"
+    }
+    )
+}
+
+// Wipes the keys, locks the bootloader and turns verity on.
+fn lockBootloader(arguments texts.List) Result<i32, Exit> {
+    changeBootloader(
+        arguments,
+        Change {
+        Command = "lock-bootloader"
+        First = "lock-relock"
+        FirstFailure = "TPM lock bit set-locked failed"
+        Second = "verity-set-on"
+        SecondFailure = "TPM verity toggle set-on failed"
+        Done = "bootloader LOCKED (verity on at next boot)"
+    }
+    )
+}
+
+// Tells the unlock tier and the shortest secret it accepts: tpm 4,
+// passphrase 12 or portable 4.
+fn tier(arguments texts.List) Result<i32, Exit> {
+    var line = "passphrase 12\n"
+    match flag(arguments, "--uid") {
+        Ok(uid): {
+            line = tierOfUser(uid)
+            say(line)
+            return .Ok(0)
+        }
+        Err(_): {}
+    }
+    line = tierOfMachine()
+    writeStatus("tier", line)
+    say(line)
+    .Ok(0)
+}
+
+fn tierOfUser(uid String) String {
+    if portable() return "portable 4\n"
+    if exists(stateFile(uid + ".priv")) return "tpm 4\n"
+    if exists(stateFile(uid + ".soft")) return "passphrase 12\n"
+    if tpmSucceeds("ensure-primary") return "tpm 4\n"
+    "passphrase 12\n"
+}
+
+fn tierOfMachine() String {
+    if portable() return "portable 4\n"
+    match readFile(stateFile("tier"), 512) {
+        Ok(saved): {
+            const content = saved.Text() else {
+                return "passphrase 12\n"
+            }
+            if text.StartsWith(content, "tpm") return "tpm 4\n"
+            return "passphrase 12\n"
+        }
+        Err(_): {}
+    }
+    if tpmSucceeds("ensure-primary") return "tpm 4\n"
+    "passphrase 12\n"
+}

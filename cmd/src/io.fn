@@ -1,0 +1,273 @@
+package main
+
+import keysettings
+import linux
+import std.bytes
+import std.io
+import std.text
+import texts
+
+// Ends a command early: the message goes to standard error and the code
+// becomes the exit status.
+struct Exit {
+    // Holds the message, without the program name.
+    Message String
+    // Holds the exit status.
+    Code i32
+}
+
+// Marks a value that is not there: a file that cannot be read, a flag
+// that was not given, a key that does not open.
+enum Absent {
+    // The value is not there.
+    Nothing
+}
+
+fn die(message String) Exit {
+    Exit { Message = text.Copy(message) Code = 1 }
+}
+
+fn note(line String) void {
+    // Standard error carries only diagnostics.
+    discard io.WriteStderrText("sintykey: " + line + "\n")
+}
+
+fn emit(data bytes.Bytes) void {
+    // Standard output is the answer; nothing is left to do when it is gone.
+    discard io.WriteStdoutBytes(data)
+}
+
+fn say(line String) void {
+    // See above.
+    discard io.WriteStdoutText(line)
+}
+
+fn succeeded<E>(result Result<void, E>) bool {
+    match result {
+        Ok: true
+        Err(_): false
+    }
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn empty() own bytes.Bytes {
+    bytes.FromText("")
+}
+
+fn decimal(value u64) String {
+    texts.FormatUnsigned(value, 10)
+}
+
+fn signed(value i64) String {
+    if value < 0 {
+        const magnitude = u64.From(-value) else {
+            return "0"
+        }
+        return "-" + decimal(magnitude)
+    }
+    const magnitude = u64.From(value) else {
+        return "0"
+    }
+    decimal(magnitude)
+}
+
+fn processID() String {
+    decimal(u64.From(linux.Process()))
+}
+
+fn now() i64 {
+    const seconds = i64.From(linux.ClockMicroseconds() / 1000000) else {
+        return 0
+    }
+    seconds
+}
+
+fn drain(descriptor i32, limit u64) own bytes.Bytes {
+    const opened = bytes.NewBuilder(limit) else {
+        return empty()
+    }
+    var builder = opened
+    var got u64 = 0
+    while got < limit {
+        const part = linux.ReadSome(descriptor, limit - got) else {
+            break
+        }
+        const size = lengthOf(part)
+        if size == 0 break
+        // The builder holds `limit` bytes and `size` is at most what is
+        // left.
+        discard builder.Write(part)
+        got += size
+    }
+    const whole = builder.Finish() else {
+        return empty()
+    }
+    whole
+}
+
+// Reads at most `limit` bytes of a file without following a final
+// symbolic link; none when it cannot be opened.
+fn readFile(path String, limit u64) Result<own bytes.Bytes, Absent> {
+    const flags = linux.ReadOnlyFlag() | linux.NoFollowFlag()
+    const descriptor = linux.OpenFile(path, flags, 0) else {
+        return .Err(.Nothing)
+    }
+    const data = drain(descriptor, limit)
+    linux.CloseDescriptor(descriptor)
+    .Ok(data)
+}
+
+// Reads standard input, where PINs and codes arrive, never on argv.
+fn readInput(limit u64) own bytes.Bytes {
+    drain(0, limit)
+}
+
+// Writes a root-only 0600 file, all of it, and makes it reach the disk:
+// true means the whole secret is durably there.
+fn writeSecret(path String, data bytes.Bytes) bool {
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.TruncateFlag() | linux.NoFollowFlag()
+    const descriptor = linux.OpenFile(path, flags, 384) else {
+        return false
+    }
+    const written = succeeded(linux.ChangeDescriptorMode(descriptor, 384)) &&
+        succeeded(linux.WriteAll(descriptor, data)) &&
+        succeeded(linux.SyncDescriptor(descriptor))
+    linux.CloseDescriptor(descriptor)
+    written
+}
+
+fn writeSecretText(path String, value String) bool {
+    writeSecret(path, bytes.FromText(value))
+}
+
+fn exists(path String) bool {
+    const descriptor = linux.OpenFile(path, linux.ReadOnlyFlag(), 0) else {
+        return false
+    }
+    linux.CloseDescriptor(descriptor)
+    true
+}
+
+fn remove(path String) bool {
+    succeeded(linux.RemovePath(path))
+}
+
+// Writes a world-readable status file for the greeter and Settings.
+fn writeStatus(name String, value String) void {
+    // The directory may already be there; its mode is set right after.
+    discard linux.MakeDirectory(keysettings.StatusDir(), 493)
+    // A status that cannot be published is only a missing hint.
+    discard linux.ChangeMode(keysettings.StatusDir(), 493)
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.TruncateFlag() | linux.NoFollowFlag()
+    const path = keysettings.StatusDir() + "/" + name
+    const descriptor = linux.OpenFile(path, flags, 420) else {
+        return
+    }
+    // See above.
+    discard linux.ChangeDescriptorMode(descriptor, 420)
+    // See above.
+    discard linux.WriteAll(descriptor, bytes.FromText(value))
+    linux.CloseDescriptor(descriptor)
+}
+
+fn clearStatus(name String) void {
+    // A status that is already gone needs nothing more.
+    discard linux.RemovePath(keysettings.StatusDir() + "/" + name)
+}
+
+// Splits standard input into lines, dropping carriage returns before
+// each line end.
+struct Lines {
+    data own bytes.Bytes
+    at u64
+
+    // Returns the next line, empty after the last.
+    fn Next(&self) own bytes.Bytes {
+        const size = lengthOf(self.data)
+        var end = self.at
+        while end < size {
+            const value = self.data.At(end) else {
+                break
+            }
+            if value == 10 break
+            end += 1
+        }
+        var last = end
+        while last > self.at {
+            const value = self.data.At(last - 1) else {
+                break
+            }
+            if value != 13 break
+            last -= 1
+        }
+        const line = self.data.Slice(self.at, last) else {
+            return empty()
+        }
+        self.at = end
+        if end < size {
+            self.at = end + 1
+        }
+        line
+    }
+}
+
+fn linesOf($data own bytes.Bytes) own Lines {
+    own Lines { data = data at = 0 }
+}
+
+// Returns the value after a flag, as `--uid 1000`.
+fn flag(arguments texts.List, name String) Result<String, Absent> {
+    var index i32 = 0
+    while index + 1 < arguments.Len() {
+        if arguments.At(index) == name {
+            return .Ok(text.Copy(arguments.At(index + 1)))
+        }
+        index += 1
+    }
+    .Err(.Nothing)
+}
+
+fn hasFlag(arguments texts.List, name String) bool {
+    var index i32 = 0
+    while index < arguments.Len() {
+        if arguments.At(index) == name return true
+        index += 1
+    }
+    false
+}
+
+fn needFlag(
+    arguments texts.List,
+    name String,
+    message String
+) Result<String, Exit> {
+    match flag(arguments, name) {
+        Ok(value): .Ok(value)
+        Err(_): .Err(die(message))
+    }
+}
+
+fn unsignedOr(value String) u64 {
+    const parsed = texts.ParseUnsigned(value, 10, 32) else {
+        return 0
+    }
+    parsed
+}
+
+fn signedOr(value String) i64 {
+    const parsed = texts.ParseUnsigned(value, 10, 63) else {
+        return 0
+    }
+    const result = i64.From(parsed) else {
+        return 0
+    }
+    result
+}

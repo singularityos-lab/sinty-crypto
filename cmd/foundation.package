@@ -1,0 +1,13 @@
+format foundation.package/v1
+name sintykey
+version 1.0.0
+language 1
+fcs strict
+source src
+test_source tests
+dependency sinty.key 1.0.0 path ../core
+dependency sinty.keysettings 1.0.0 path ../settings
+dependency crypto ^0.1.2 registry foundation
+dependency fido2 ^0.1.0 registry foundation
+dependency linux ^0.1.46 registry foundation
+dependency texts ^0.1.10 registry foundation

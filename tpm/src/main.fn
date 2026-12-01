@@ -1,0 +1,192 @@
+package main
+
+import std.bytes
+import std.env
+import std.text
+import texts
+import tpm2
+
+fn persistentPrimary() u64 {
+    2164260865
+}
+
+fn lockoutExit() i32 {
+    75
+}
+
+fn usage() String {
+    "usage: sintykey-tpm ensure-primary|seal|unseal|verify|sign-create|" +
+        "sign|lockout-wait|lock-read|lock-unlock|lock-relock|verity-read|" +
+        "verity-set-off|verity-set-on|ek-fingerprint|counter-define|" +
+        "counter-read|counter-bump ..."
+}
+
+fn failed(what String, problem tpm2.Error) Fatal {
+    match problem {
+        Response(code): fatal(
+            what + " failed: 0x" + texts.FormatUnsigned(code, 16) + " (" +
+            tpm2.DescribeCode(code) + ")"
+        )
+        _: fatal(what + " failed: " + tpm2.Describe(problem))
+    }
+}
+
+// Reports a TPM that cannot be reached with the code the TSS TCTI layer
+// gives for it, TSS2_TCTI_RC_IO_ERROR.
+fn unreachable(problem tpm2.Error) Fatal {
+    match problem {
+        Transport(_): fatal("tcti init failed: 0xa000a (tcti:IO failure)")
+        _: failed("tcti init", problem)
+    }
+}
+
+fn variable(name String) String {
+    const read = env.Get(name) else {
+        return ""
+    }
+    match read {
+        Some(value): value
+        None: ""
+    }
+}
+
+fn configuration() Result<String, Fatal> {
+    const configured = variable("SINTYKEY_TCTI")
+    if configured != "" return .Ok(configured)
+    if present("/dev/tpmrm0") return .Ok("device:/dev/tpmrm0")
+    if present("/dev/tpm0") return .Ok("device:/dev/tpm0")
+    .Err(fatal("no TPM device"))
+}
+
+// Reads SINTYKEY_SEAL_PCRS, comma-separated decimal PCR indices of the
+// SHA-256 bank, into a bitmap. Zero keeps sealing to the PIN alone.
+fn sealPCRs() u64 {
+    const listed = variable("SINTYKEY_SEAL_PCRS")
+    if listed == "" return 0
+    var mask u64 = 0
+    const parts = texts.Split(listed, 44)
+    var index i32 = 0
+    while index < parts.Len() {
+        const part = texts.Trim(parts.At(index))
+        index += 1
+        const parsed = texts.ParseUnsigned(part, 10, 8) else {
+            continue
+        }
+        if parsed >= 24 continue
+        mask = mask | (1 << parsed)
+    }
+    mask
+}
+
+fn authorization(value bytes.Bytes) Result<void, Fatal> {
+    if lengthOf(value) > 64 return .Err(fatal("pin too long"))
+    .Ok
+}
+
+fn pad32(value bytes.Bytes) Result<own bytes.Bytes, Fatal> {
+    const size = lengthOf(value)
+    if size > 32 return .Err(fatal("ecc coordinate too long"))
+    const opened = bytes.NewBuilder(32) else {
+        return .Err(fatal("ecc coordinate too long"))
+    }
+    var out = opened
+    var index = size
+    while index < 32 {
+        // The builder holds 32 bytes.
+        discard out.WriteByte(0)
+        index += 1
+    }
+    // See above: the padding and the value add up to 32 bytes.
+    discard out.Write(value)
+    const done = out.Finish() else {
+        return .Err(fatal("ecc coordinate too long"))
+    }
+    .Ok(done)
+}
+
+fn joined(
+    first bytes.Bytes,
+    second bytes.Bytes
+) Result<own bytes.Bytes, Fatal> {
+    const opened = bytes.NewBuilder(lengthOf(first) + lengthOf(second)) else {
+        return .Err(fatal("out of memory"))
+    }
+    var out = opened
+    // The builder holds both values.
+    discard out.Write(first)
+    // See above.
+    discard out.Write(second)
+    const done = out.Finish() else {
+        return .Err(fatal("out of memory"))
+    }
+    .Ok(done)
+}
+
+fn bigEndian(data bytes.Bytes, count u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < count {
+        const byte = data.At(index) else {
+            return 0
+        }
+        value = (value << 8) | byte
+        index += 1
+    }
+    value
+}
+
+fn littleEndian(data bytes.Bytes, from u64) u64 {
+    var value u64 = 0
+    var index u64 = 8
+    while index > 0 {
+        index -= 1
+        const byte = data.At(from + index) else {
+            return 0
+        }
+        value = (value << 8) | byte
+    }
+    value
+}
+
+fn parseIndex(argument String) Result<u64, Fatal> {
+    var digits = text.Copy(argument)
+    if text.StartsWith(argument, "0x") {
+        digits = texts.Slice(argument, 2, text.ByteLen(argument))
+    }
+    const value = texts.ParseUnsigned(digits, 16, 32) else {
+        return .Err(fatal("bad index: " + argument))
+    }
+    if value < keyCounterFirst() || value > keyCounterLast() {
+        return .Err(fatal("index outside the Key counter range: " + argument))
+    }
+    .Ok(value)
+}
+
+fn run(arguments texts.List) Result<i32, Fatal> {
+    if arguments.Len() < 1 return .Err(fatal(usage()))
+    const command = arguments.At(0)
+    const configured = configuration() else problem {
+        return .Err(problem)
+    }
+    const opened = tpm2.OpenConfigured(configured) else problem {
+        return .Err(unreachable(problem))
+    }
+    var helper = Helper { chip = tpm2.NewTPM($opened) lockedOut = false }
+    // A TPM that already started answers TPM_RC_INITIALIZE.
+    discard helper.chip.Startup()
+    helper.dispatch(command, arguments)
+}
+
+fn main(arguments [String]) i32 {
+    var args = texts.NewList()
+    for value in arguments {
+        args.Append(text.Copy(value))
+    }
+    match run(args) {
+        Ok(code): code
+        Err(problem): {
+            complain(problem.Message)
+            1
+        }
+    }
+}

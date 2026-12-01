@@ -1,0 +1,79 @@
+package pam_sinty
+
+import linux
+import pam
+import std.bytes
+import std.format
+import users
+
+fn readsHome(home String) void {
+    const descriptor = linux.OpenToRead(home + "/.bashrc") else {
+        diagnose(
+            "session IN-SESSION read .bashrc -> FAILED (plaintext name " +
+            "absent -> key not active, or no .bashrc)"
+        )
+        return
+    }
+    var count = "-1"
+    match linux.ReadSome(descriptor, 32) {
+        Ok(part): {
+            count = decimal(lengthOf(part))
+        }
+        Err(_): {}
+    }
+    linux.CloseDescriptor(descriptor)
+    diagnose(
+        "session IN-SESSION read .bashrc -> OK n=" + count +
+        " == CROWN: /home decrypts with the key just added"
+    )
+}
+
+fn openSession(handle pam.Handle) i32 {
+    var name = "?"
+    var known = false
+    match handle.User() {
+        Ok(found): {
+            name = found
+            known = true
+        }
+        Err(_): {}
+    }
+    const key = handle.Kept(dataKey()) else code {
+        diagnose(
+            "session user=" + name + " pid=" + processID() +
+            " get_data FAILED rc=" + format.I32(code) +
+            " -> NO key added (silent success)"
+        )
+        return pam.Success()
+    }
+    if !known return pam.SessionError()
+    const account = users.Lookup(name) else {
+        return pam.SessionError()
+    }
+    const directory = linux.OpenDirectory(account.HomeDir) else {
+        return pam.SessionError()
+    }
+    linux.CloseDescriptor(directory)
+    var added = false
+    var identifier = hexOf(bytes.FromText("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"))
+    match linux.AddEncryptionKey(account.HomeDir, key) {
+        Ok(value): {
+            added = true
+            identifier = hexOf(value)
+        }
+        Err(_): {}
+    }
+    var code = "-1"
+    if added {
+        code = "0"
+    }
+    diagnose(
+        "session user=" + name + " pid=" + processID() + " pw_dir=" +
+        account.HomeDir + " add-key rc=" + code + " added-id=" +
+        identifier
+    )
+    if !added return pam.SessionError()
+    armQuickUnlock(account.Uid)
+    readsHome(account.HomeDir)
+    pam.Success()
+}

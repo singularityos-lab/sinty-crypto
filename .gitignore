@@ -1,5 +1,3 @@
-zig-out/
-.zig-cache/
-*.a
-*.so
-*.o
+build/
+.foundation/
+**/.foundation/

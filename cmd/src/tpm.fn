@@ -1,0 +1,107 @@
+package main
+
+import keysettings
+import linux
+import std.io
+import std.text
+import texts
+
+fn lockoutExit() i32 {
+    75
+}
+
+fn tpmTimeout() u64 {
+    30000
+}
+
+// Tells whether this is a portable install, whose keys never depend on
+// the TPM of the machine it boots on.
+fn portable() bool {
+    exists(keysettings.StateDir() + "/portable")
+}
+
+fn argv(parts texts.List) String {
+    var out = keysettings.TPMProgram() + "\0"
+    var index i32 = 0
+    while index < parts.Len() {
+        out = out + parts.At(index) + "\0"
+        index += 1
+    }
+    out
+}
+
+fn words(first String) texts.List {
+    var out = texts.NewList()
+    out.Append(text.Copy(first))
+    out
+}
+
+// What a run of the TPM helper left: its exit status, or -1 when it was
+// killed or timed out, and what it printed.
+struct Helped {
+    // Holds the exit status, or -1.
+    Code i32
+    // Holds standard output when it was kept.
+    Output String
+}
+
+fn helped(parts texts.List, keepOutput bool) Helped {
+    if portable() return Helped { Code = -1 Output = "" }
+    var tool = linux.NewTool(keysettings.TPMProgram(), argv(parts))
+    tool.Timeout = tpmTimeout()
+    tool.Split = true
+    tool.Limit = 4096
+    const ended = linux.RunTool(tool) else {
+        return Helped { Code = 127 Output = "" }
+    }
+    if ended.Errors != "" {
+        // Standard error carries only the helper's diagnostics.
+        discard io.WriteStderrText(ended.Errors)
+    }
+    if !keepOutput && ended.Output != "" {
+        // Standard output carries what the helper answered.
+        discard io.WriteStdoutText(ended.Output)
+    }
+    if ended.TimedOut || ended.Signal != 0 {
+        return Helped { Code = -1 Output = "" }
+    }
+    Helped { Code = ended.ExitCode Output = text.Copy(ended.Output) }
+}
+
+// Runs the TPM helper with an explicit argument vector and returns its
+// exit status. The TPM secrets travel as 0600 files, never as argv.
+fn runTPM(parts texts.List) i32 {
+    helped(parts, false).Code
+}
+
+fn tpmSucceeds(command String) bool {
+    runTPM(words(command)) == 0
+}
+
+fn waitName(uid String) String {
+    "wait-" + uid
+}
+
+fn writeTPMWait(uid String, locked bool) void {
+    const read = helped(words("lockout-wait"), true)
+    var seconds i64 = 0
+    if read.Code == 0 {
+        seconds = signedOr(texts.TrimSpace(read.Output))
+    }
+    if !locked && seconds <= 0 return
+    var wait = seconds
+    if wait <= 0 {
+        wait = 60
+    }
+    writeStatus(waitName(uid), signed(now() + wait) + "\n")
+}
+
+fn noteTPMFailure(uid String, code i32) void {
+    if code == lockoutExit() {
+        writeTPMWait(uid, true)
+        return
+    }
+    if code > 0 {
+        writeTPMWait(uid, false)
+    }
+}

@@ -1,0 +1,88 @@
+package pam_sinty
+
+import keysettings
+import linux
+import std.bytes
+import texts
+
+// Stands for a value that is not there.
+enum Absent {
+    // Holds nothing.
+    Nothing
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn decimal(value u64) String {
+    texts.FormatUnsigned(value, 10)
+}
+
+fn exists(path String) bool {
+    const descriptor = linux.OpenToRead(path) else {
+        return false
+    }
+    linux.CloseDescriptor(descriptor)
+    true
+}
+
+fn hasSecurityKeys(uid String) bool {
+    exists(keysettings.StatusDir() + "/" + uid + ".security-keys")
+}
+
+fn joined(head String, secret bytes.Bytes) Result<own bytes.Bytes, Absent> {
+    const opened = bytes.NewBuilder(
+        lengthOf(bytes.FromText(head)) + lengthOf(secret) + 1
+    ) else {
+        return .Err(.Nothing)
+    }
+    var out = opened
+    // The builder holds the head, the secret and the newline.
+    discard out.Write(bytes.FromText(head))
+    // See above.
+    discard out.Write(secret)
+    // See above.
+    discard out.WriteByte(10)
+    const done = out.Finish() else {
+        return .Err(.Nothing)
+    }
+    .Ok(done)
+}
+
+fn hexOf(data bytes.Bytes) String {
+    const digits = "0123456789abcdef"
+    var out = ""
+    var index u64 = 0
+    while index < lengthOf(data) {
+        const value = data.At(index) else {
+            return out
+        }
+        out = out + texts.Slice(digits, value >> 4, (value >> 4) + 1) +
+            texts.Slice(digits, value & 15, (value & 15) + 1)
+        index += 1
+    }
+    out
+}
+
+fn diagnose(line String) void {
+    if !keysettings.DebugDiagnostics() return
+    const whole = line + "\n"
+    if lengthOf(bytes.FromText(whole)) > 256 return
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.AppendFlag()
+    const log = keysettings.DiagnosticsLog()
+    const descriptor = linux.OpenFile(log, flags, 384) else {
+        return
+    }
+    // Diagnostics never change the verdict.
+    discard linux.WriteAll(descriptor, bytes.FromText(whole))
+    linux.CloseDescriptor(descriptor)
+}
+
+fn processID() String {
+    decimal(u64.From(linux.Process()))
+}

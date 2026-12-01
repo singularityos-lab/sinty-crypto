@@ -1,0 +1,47 @@
+package key
+
+import std.bytes
+import std.text
+import texts
+
+test "a recovery blob opens with its secret and only with it" {
+    const fresh = Generate() else {
+        expect(false)
+        return
+    }
+    const secret = bytes.FromText("ABCDE-FGHJK")
+    const blob = Wrap(fresh, secret) else {
+        expect(false)
+        return
+    }
+    expect(lengthOf(blob) == 88)
+    const opened = Unwrap(blob, secret) else {
+        expect(false)
+        return
+    }
+    expect(bytes.ConstantTimeEqual(opened, fresh))
+    var refused = false
+    match Unwrap(blob, bytes.FromText("WRONG-SECRET")) {
+        Ok(_): {}
+        Err(problem): {
+            match problem {
+                Wrong: {
+                    refused = true
+                }
+                _: {}
+            }
+        }
+    }
+    expect(refused)
+}
+
+test "a recovery code is five groups of five Crockford symbols" {
+    const code = NewRecoveryCode() else {
+        expect(false)
+        return
+    }
+    expect(text.ByteLen(code) == 29)
+    expect(texts.Slice(code, 5, 6) == "-")
+    expect(texts.Slice(code, 23, 24) == "-")
+    expect(!text.Contains(code, "I") && !text.Contains(code, "L"))
+}

@@ -1,0 +1,130 @@
+package pam_sinty
+
+import keysettings
+import linux
+import std.bytes
+
+fn keySize() u64 {
+    32
+}
+
+fn arguments(command String, uid String) String {
+    keysettings.KeyProgram() + "\0" + command + "\0--uid\0" + uid + "\0"
+}
+
+fn closeAll(first i32, second i32, third i32, fourth i32) void {
+    linux.CloseDescriptor(first)
+    linux.CloseDescriptor(second)
+    linux.CloseDescriptor(third)
+    linux.CloseDescriptor(fourth)
+}
+
+fn exitedCleanly(process i32) bool {
+    const ended = linux.WaitFor(process) else {
+        return false
+    }
+    !ended.Signaled() && ended.Code == 0
+}
+
+fn readKey(descriptor i32) Result<own bytes.Bytes, Absent> {
+    const opened = bytes.NewBuilder(keySize()) else {
+        return .Err(.Nothing)
+    }
+    var out = opened
+    var got u64 = 0
+    while got < keySize() {
+        const part = linux.ReadSome(descriptor, keySize() - got) else {
+            break
+        }
+        const size = lengthOf(part)
+        if size == 0 break
+        // The builder holds the key and `size` is at most what is left.
+        discard out.Write(part)
+        got += size
+    }
+    const done = out.Finish() else {
+        return .Err(.Nothing)
+    }
+    .Ok(done)
+}
+
+// Runs `sintykey unseal` with the PIN on its standard input and returns
+// the key it prints. A caller that is set-user-ID root runs it as root in
+// full, with a fixed PATH and nothing else of the caller's environment.
+fn unseal(uid String, pin bytes.Bytes) Result<own bytes.Bytes, Absent> {
+    const input = linux.Pipe() else {
+        return .Err(.Nothing)
+    }
+    const output = linux.Pipe() else {
+        linux.CloseDescriptor(input.Reader)
+        linux.CloseDescriptor(input.Writer)
+        return .Err(.Nothing)
+    }
+    var program = linux.NewProgram(
+        keysettings.KeyProgram(),
+        arguments("unseal", uid)
+    )
+    program.Input = input.Reader
+    program.Output = output.Writer
+    program.Error = 2
+    if linux.User() != 0 && linux.EffectiveUser() == 0 {
+        program.HasIdentity = true
+        program.Environment = "PATH=/usr/sbin:/usr/bin\0"
+    }
+    const process = linux.Start(program) else {
+        closeAll(input.Reader, input.Writer, output.Reader, output.Writer)
+        return .Err(.Nothing)
+    }
+    linux.CloseDescriptor(input.Reader)
+    linux.CloseDescriptor(output.Writer)
+    // A helper that stopped early fails below on its exit status.
+    discard linux.WriteAll(input.Writer, pin)
+    linux.CloseDescriptor(input.Writer)
+    const read = readKey(output.Reader)
+    linux.CloseDescriptor(output.Reader)
+    const fine = exitedCleanly(process)
+    const key = read else {
+        return .Err(.Nothing)
+    }
+    if !fine || lengthOf(key) != keySize() return .Err(.Nothing)
+    .Ok(key)
+}
+
+// Runs `sintykey change-pin` to rewrap the key under a new secret.
+fn changePin(uid String, old bytes.Bytes, renewed bytes.Bytes) bool {
+    const input = linux.Pipe() else {
+        return false
+    }
+    var program = linux.NewProgram(
+        keysettings.KeyProgram(),
+        arguments("change-pin", uid)
+    )
+    program.Input = input.Reader
+    program.Error = 2
+    const process = linux.Start(program) else {
+        linux.CloseDescriptor(input.Reader)
+        linux.CloseDescriptor(input.Writer)
+        return false
+    }
+    linux.CloseDescriptor(input.Reader)
+    var written = false
+    match joined("", old) {
+        Ok(first): match joined("", renewed) {
+            Ok(second): {
+                written = succeeded(linux.WriteAll(input.Writer, first)) &&
+                    succeeded(linux.WriteAll(input.Writer, second))
+            }
+            Err(_): {}
+        }
+        Err(_): {}
+    }
+    linux.CloseDescriptor(input.Writer)
+    exitedCleanly(process) && written
+}
+
+fn succeeded(result Result<void, linux.Error>) bool {
+    match result {
+        Ok: true
+        Err(_): false
+    }
+}

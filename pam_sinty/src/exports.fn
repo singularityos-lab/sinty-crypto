@@ -1,0 +1,65 @@
+package pam_sinty
+
+import pam
+
+// Signs the user in with the PIN, or a domain user with the password, and
+// keeps the unsealed key for the session phase.
+//
+// SAFETY: libpam passes a live handle and `count` C strings in `values`.
+extern c fn Authenticate(
+    handle *void,
+    flags i32,
+    count i32,
+    values *const *const u8
+) i32 as pam_sm_authenticate {
+    authenticate(pam.HandleOf(handle), pam.Arguments(count, values))
+}
+
+// Sets no credentials: the key reaches the kernel in the session phase.
+//
+// SAFETY: libpam passes a live handle and `count` C strings in `values`.
+extern c fn SetCredentials(
+    handle *void,
+    flags i32,
+    count i32,
+    values *const *const u8
+) i32 as pam_sm_setcred {
+    pam.Success()
+}
+
+// Refuses an account an administrator locked.
+//
+// SAFETY: libpam passes a live handle and `count` C strings in `values`.
+extern c fn CheckAccount(
+    handle *void,
+    flags i32,
+    count i32,
+    values *const *const u8
+) i32 as pam_sm_acct_mgmt {
+    checkAccount(pam.HandleOf(handle))
+}
+
+// Adds the key kept by the auth phase to the file system of the home, so
+// the user's encrypted files open.
+//
+// SAFETY: libpam passes a live handle and `count` C strings in `values`.
+extern c fn OpenSession(
+    handle *void,
+    flags i32,
+    count i32,
+    values *const *const u8
+) i32 as pam_sm_open_session {
+    openSession(pam.HandleOf(handle))
+}
+
+// Leaves the key in the kernel when a session closes.
+//
+// SAFETY: libpam passes a live handle and `count` C strings in `values`.
+extern c fn CloseSession(
+    handle *void,
+    flags i32,
+    count i32,
+    values *const *const u8
+) i32 as pam_sm_close_session {
+    pam.Success()
+}

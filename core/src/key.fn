@@ -1,0 +1,158 @@
+package key
+
+import crypto
+import std.bytes
+import texts
+
+// Returns the size of a CE master key in bytes.
+fn KeySize() u64 {
+    32
+}
+
+fn saltSize() u64 {
+    16
+}
+
+fn nonceSize() u64 {
+    24
+}
+
+fn tagSize() u64 {
+    16
+}
+
+// Returns the size of a recovery blob: salt, nonce, the sealed key and
+// its tag.
+fn BlobSize() u64 {
+    saltSize() + nonceSize() + KeySize() + tagSize()
+}
+
+// Says why a key operation failed.
+enum Failure {
+    // The random source or the key derivation failed.
+    Unavailable
+    // An input has the wrong size.
+    Invalid
+    // The recovery code does not open the blob.
+    Wrong
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// Returns a fresh random CE master key from the kernel random source; it
+// fails rather than fall back to a weaker one.
+fn Generate() Result<own bytes.Bytes, Failure> {
+    const fresh = bytes.Random(KeySize()) else {
+        return .Err(.Unavailable)
+    }
+    .Ok(fresh)
+}
+
+fn alphabet() String {
+    "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+}
+
+// Returns a recovery code for 128 random bits: Crockford Base32 without
+// ambiguous glyphs, in groups of five joined by dashes. The three bits
+// left after the last full symbol are dropped.
+fn NewRecoveryCode() Result<String, Failure> {
+    const raw = bytes.Random(16) else {
+        return .Err(.Unavailable)
+    }
+    var out = ""
+    var accumulator u64 = 0
+    var bits u64 = 0
+    var emitted u64 = 0
+    var index u64 = 0
+    while index < 16 {
+        const value = raw.At(index) else {
+            return .Err(.Unavailable)
+        }
+        accumulator = ((accumulator << 8) | value) & 65535
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            if emitted != 0 && emitted % 5 == 0 {
+                out = out + "-"
+            }
+            const symbol = (accumulator >> bits) & 31
+            out = out + texts.Slice(alphabet(), symbol, symbol + 1)
+            emitted += 1
+        }
+        index += 1
+    }
+    .Ok(out)
+}
+
+fn derive(
+    secret bytes.Bytes,
+    salt bytes.Bytes
+) Result<own bytes.Bytes, Failure> {
+    const key = crypto.Argon2id(secret, salt, 3, 65536, 1, 32) else {
+        return .Err(.Unavailable)
+    }
+    .Ok(key)
+}
+
+// Wraps a CE key under a recovery secret: XChaCha20-Poly1305 keyed by
+// Argon2id of the secret (3 passes, 64 MiB, one lane) over a random
+// salt. The blob is the salt, the nonce, the sealed key and the tag.
+fn Wrap(key bytes.Bytes, secret bytes.Bytes) Result<own bytes.Bytes, Failure> {
+    if lengthOf(key) != KeySize() return .Err(.Invalid)
+    const salt = bytes.Random(saltSize()) else {
+        return .Err(.Unavailable)
+    }
+    const nonce = bytes.Random(nonceSize()) else {
+        return .Err(.Unavailable)
+    }
+    const derived = derive(secret, salt) else problem {
+        return .Err(problem)
+    }
+    const sealed = crypto.SealX(derived, nonce, key, bytes.FromText("")) else {
+        return .Err(.Unavailable)
+    }
+    const opened = bytes.NewBuilder(BlobSize()) else {
+        return .Err(.Unavailable)
+    }
+    var blob = opened
+    // The builder holds the salt, the nonce and the sealed key with its
+    // tag, which add up to its size.
+    discard blob.Write(salt)
+    // See above.
+    discard blob.Write(nonce)
+    // See above.
+    discard blob.Write(sealed)
+    const whole = blob.Finish() else {
+        return .Err(.Unavailable)
+    }
+    .Ok(whole)
+}
+
+// Opens a recovery blob with its secret and returns the CE key.
+fn Unwrap(
+    blob bytes.Bytes,
+    secret bytes.Bytes
+) Result<own bytes.Bytes, Failure> {
+    if lengthOf(blob) != BlobSize() return .Err(.Invalid)
+    const salt = blob.Slice(0, saltSize()) else {
+        return .Err(.Invalid)
+    }
+    const nonce = blob.Slice(saltSize(), saltSize() + nonceSize()) else {
+        return .Err(.Invalid)
+    }
+    const sealed = blob.Slice(saltSize() + nonceSize(), BlobSize()) else {
+        return .Err(.Invalid)
+    }
+    const derived = derive(secret, salt) else problem {
+        return .Err(problem)
+    }
+    const key = crypto.OpenX(derived, nonce, sealed, bytes.FromText("")) else {
+        return .Err(.Wrong)
+    }
+    .Ok(key)
+}

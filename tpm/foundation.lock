@@ -1,0 +1,12 @@
+format foundation.lock/v1
+root sinty.keytpm 1.0.0
+target linux
+package linux 0.1.47 sha256:fbf467601626a819371e03d23f59be8d6836ff32996c0eed88f699c1cb352395 registry foundation
+package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package tpm2 0.1.0 sha256:e1015e573a7121f3bcb5041a0121993cd4b66d70f897b949dd1195e90cd4bc43 registry foundation
+edge linux texts
+edge sinty.keytpm linux
+edge sinty.keytpm texts
+edge sinty.keytpm tpm2
+edge tpm2 linux
+edge tpm2 texts

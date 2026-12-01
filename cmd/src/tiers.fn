@@ -1,0 +1,357 @@
+package main
+
+import key
+import keysettings
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+fn keySize() u64 {
+    32
+}
+
+// Without a TPM there is no hardware dictionary-attack lockout, so the
+// software tier needs a real passphrase rather than a short PIN.
+fn softMinimum() u64 {
+    12
+}
+
+fn portableMinimum() u64 {
+    4
+}
+
+fn portableFreeTries() u64 {
+    3
+}
+
+fn portableMaxWait() i64 {
+    3600
+}
+
+fn verifierESP() String {
+    "/boot/efi/EFI/atom"
+}
+
+fn verifierDir() String {
+    verifierESP() + "/state/pin"
+}
+
+// Prepares the scratch directory: a boot unit creates it root-owned 0700
+// before any session; this re-asserts the mode, as it must never be
+// world-writable.
+fn ensureScratch() void {
+    // The directory may already be there; its mode is set right after.
+    discard linux.MakeDirectory(keysettings.ScratchDir(), 448)
+    // A scratch directory whose mode cannot be set is caught by the
+    // helper refusing to read the files below it.
+    discard linux.ChangeMode(keysettings.ScratchDir(), 448)
+}
+
+// The files of one sealed object and the transient PIN beside it.
+struct Paths {
+    // Names the public part of the sealed object.
+    Public String
+    // Names the private part of the sealed object.
+    Private String
+    // Names the transient PIN file.
+    PIN String
+}
+
+fn pathsOf(directory String, uid String) Paths {
+    ensureScratch()
+    Paths {
+        Public = directory + "/" + uid + ".pub"
+        Private = directory + "/" + uid + ".priv"
+        PIN = keysettings.ScratchDir() + "/.pin." + uid + "." + processID()
+    }
+}
+
+// Returns the secret up to its first NUL byte, as a C string carries it,
+// and refuses one longer than 511 bytes.
+fn cSecret(secret bytes.Bytes) Result<own bytes.Bytes, Absent> {
+    const size = lengthOf(secret)
+    if size > 511 return .Err(.Nothing)
+    var end u64 = 0
+    while end < size {
+        const value = secret.At(end) else {
+            return .Err(.Nothing)
+        }
+        if value == 0 break
+        end += 1
+    }
+    const kept = secret.Slice(0, end) else {
+        return .Err(.Nothing)
+    }
+    .Ok(kept)
+}
+
+// Seals the key under the PIN through the TPM helper; false when no TPM
+// works.
+fn tpmSeal(paths Paths, sealed bytes.Bytes, pin bytes.Bytes) bool {
+    const keyFile = keysettings.ScratchDir() + "/.k." + processID() + ".tmp"
+    if !writeSecret(keyFile, sealed) return false
+    if !writeSecret(paths.PIN, pin) {
+        // The transient key is removed whatever happens next.
+        discard remove(keyFile)
+        return false
+    }
+    var parts = words("seal")
+    parts.Append(text.Copy(keyFile))
+    parts.Append(text.Copy(paths.PIN))
+    parts.Append(text.Copy(paths.Public))
+    parts.Append(text.Copy(paths.Private))
+    const code = runTPM(parts)
+    // The transient plaintext files go as soon as the helper ends.
+    discard remove(keyFile)
+    // See above.
+    discard remove(paths.PIN)
+    code == 0
+}
+
+// Wraps the key under the secret with Argon2id and XChaCha20-Poly1305
+// into `{name}.soft`: the software tier used when no TPM seal works.
+fn softSeal(name String, sealed bytes.Bytes, secret bytes.Bytes) bool {
+    match cSecret(secret) {
+        Ok(phrase): {
+            const blob = key.Wrap(sealed, phrase) else {
+                return false
+            }
+            writeSecret(keysettings.StateDir() + "/" + name + ".soft", blob)
+        }
+        Err(_): false
+    }
+}
+
+fn softUnseal(name String, secret bytes.Bytes) Result<own bytes.Bytes, Absent> {
+    const softPath = keysettings.StateDir() + "/" + name + ".soft"
+    const blob = readFile(softPath, 128) else {
+        return .Err(.Nothing)
+    }
+    const phrase = cSecret(secret) else {
+        return .Err(.Nothing)
+    }
+    const opened = key.Unwrap(blob, phrase) else {
+        return .Err(.Nothing)
+    }
+    .Ok(opened)
+}
+
+fn triesPath(uid String) String {
+    keysettings.StateDir() + "/" + uid + ".tries"
+}
+
+// The failed attempts against a portable software key and when the last
+// one happened.
+struct Tries {
+    // Holds the failures in a row.
+    Count u64
+    // Holds when the last one happened, in Unix seconds.
+    Last i64
+}
+
+fn readTries(uid String) Tries {
+    const data = readFile(triesPath(uid), 64) else {
+        return Tries { Count = 0 Last = 0 }
+    }
+    const content = data.Text() else {
+        return Tries { Count = 0 Last = 0 }
+    }
+    const fields = texts.Fields(content)
+    var count u64 = 0
+    var last i64 = 0
+    if fields.Len() > 0 {
+        count = unsignedOr(fields.At(0))
+    }
+    if fields.Len() > 1 {
+        last = signedOr(fields.At(1))
+    }
+    Tries { Count = count Last = last }
+}
+
+// Returns how long to wait after `count` failures: nothing for the first
+// three, then five seconds doubling up to an hour.
+fn tryWait(count u64) i64 {
+    if count < portableFreeTries() return 0
+    var shift = count - portableFreeTries()
+    if shift > 12 {
+        shift = 12
+    }
+    const base u64 = 5
+    const wait = i64.From(base << shift) else {
+        return portableMaxWait()
+    }
+    if wait > portableMaxWait() return portableMaxWait()
+    wait
+}
+
+// Opens the software blob, counting failures and refusing during the
+// wait they impose.
+fn softUnsealCounted(
+    uid String,
+    secret bytes.Bytes
+) Result<own bytes.Bytes, Absent> {
+    const softPath = keysettings.StateDir() + "/" + uid + ".soft"
+    if !exists(softPath) return .Err(.Nothing)
+    const tries = readTries(uid)
+    const moment = now()
+    if moment < tries.Last + tryWait(tries.Count) return .Err(.Nothing)
+    match softUnseal(uid, secret) {
+        Ok(opened): {
+            // A missing tries file is already the clean state.
+            discard remove(triesPath(uid))
+            clearStatus(waitName(uid))
+            return .Ok(opened)
+        }
+        Err(_): {}
+    }
+    const next = tries.Count + 1
+    // A tries file that cannot be written only loses the throttle step.
+    discard writeSecretText(
+        triesPath(uid),
+        decimal(next) + " " + signed(moment) + "\n"
+    )
+    const wait = tryWait(next)
+    if wait > 0 {
+        writeStatus(waitName(uid), signed(moment + wait) + "\n")
+    }
+    .Err(.Nothing)
+}
+
+// Seals the key at the best tier available: the TPM when it works,
+// otherwise the software tier unless the build forbids it.
+fn resealAny(
+    uid String,
+    paths Paths,
+    sealed bytes.Bytes,
+    secret bytes.Bytes
+) bool {
+    if portable() {
+        // A portable install also keeps a TPM copy where one works.
+        discard tpmSeal(paths, sealed, secret)
+        return lengthOf(secret) >= portableMinimum() &&
+            softSeal(uid, sealed, secret)
+    }
+    if tpmSeal(paths, sealed, secret) return true
+    if keysettings.EnforceTPM() return false
+    if lengthOf(secret) < softMinimum() return false
+    softSeal(uid, sealed, secret)
+}
+
+// Recovers the key from whichever tier holds it.
+fn unsealAny(
+    uid String,
+    paths Paths,
+    secret bytes.Bytes
+) Result<own bytes.Bytes, Absent> {
+    if !writeSecret(paths.PIN, secret) return .Err(.Nothing)
+    const output = keysettings.ScratchDir() + "/.out." + uid + "." + processID()
+    var parts = words("unseal")
+    parts.Append(text.Copy(paths.PIN))
+    parts.Append(text.Copy(paths.Public))
+    parts.Append(text.Copy(paths.Private))
+    parts.Append(text.Copy(output))
+    const code = runTPM(parts)
+    // The transient PIN goes as soon as the helper ends.
+    discard remove(paths.PIN)
+    if code == 0 {
+        const read = readFile(output, keySize())
+        // The unsealed key leaves the scratch directory at once.
+        discard remove(output)
+        clearStatus(waitName(uid))
+        match read {
+            Ok(opened): {
+                if lengthOf(opened) == keySize() return .Ok(opened)
+                return .Err(.Nothing)
+            }
+            Err(_): {
+                return .Err(.Nothing)
+            }
+        }
+    }
+    if code == lockoutExit() {
+        writeTPMWait(uid, true)
+        return .Err(.Nothing)
+    }
+    noteTPMFailure(uid, code)
+    softUnsealCounted(uid, secret)
+}
+
+fn verifierPath(uid String, extension String) String {
+    verifierDir() + "/" + uid + "." + extension
+}
+
+fn hasVerifier(uid String) bool {
+    const flags = linux.ReadOnlyFlag() | linux.NoFollowFlag()
+    const descriptor = linux.OpenFile(
+        verifierPath(uid, "priv"),
+        flags,
+        0
+    ) else {
+        return false
+    }
+    linux.CloseDescriptor(descriptor)
+    true
+}
+
+fn copyOut(source String, destination String) bool {
+    const data = readFile(source, 8192) else {
+        return false
+    }
+    const staged = destination + ".tmp"
+    if !writeSecret(staged, data) return false
+    succeeded(linux.Rename(staged, destination))
+}
+
+// Seals a throwaway key under the PIN onto the ESP, so the recovery
+// environment can check the PIN without the user's data.
+fn sealVerifier(uid String, pin bytes.Bytes) void {
+    const flags = linux.ReadOnlyFlag() | linux.DirectoryFlag()
+    const esp = linux.OpenFile(verifierESP(), flags, 0) else {
+        return
+    }
+    linux.CloseDescriptor(esp)
+    // Both directories may already be there.
+    discard linux.MakeDirectory(verifierESP() + "/state", 493)
+    // See above.
+    discard linux.MakeDirectory(verifierDir(), 448)
+    const scratch = pathsOf(keysettings.ScratchDir(), uid)
+    const fresh = key.Generate() else {
+        return
+    }
+    if tpmSeal(scratch, fresh, pin) {
+        if !copyOut(scratch.Public, verifierPath(uid, "pub")) ||
+            !copyOut(scratch.Private, verifierPath(uid, "priv")) {
+            note("the recovery PIN verifier could not be written")
+        }
+    }
+    // The scratch copies are removed whatever happened.
+    discard remove(scratch.Public)
+    // See above.
+    discard remove(scratch.Private)
+}
+
+fn dropVerifiers() void {
+    const opened = fs.OpenDir(verifierDir()) else {
+        return
+    }
+    var reader = opened
+    while true {
+        const next = reader.Next() else {
+            break
+        }
+        match next {
+            Some(name): {
+                if text.EndsWith(name, ".pub") || text.EndsWith(name, ".priv") {
+                    // A verifier that cannot be removed stays unusable
+                    // once the keys it guarded are gone.
+                    discard remove(verifierDir() + "/" + name)
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+}

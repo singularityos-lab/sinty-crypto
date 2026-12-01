@@ -1,0 +1,744 @@
+package main
+
+import key
+import keysettings
+import linux
+import std.bytes
+import std.text
+import texts
+
+fn tooShort() Exit {
+    die("PIN too short: minimum 4 characters")
+}
+
+fn copyOf(data bytes.Bytes) own bytes.Bytes {
+    sliceOf(data, 0, lengthOf(data))
+}
+
+fn stateFile(name String) String {
+    keysettings.StateDir() + "/" + name
+}
+
+fn keysPath(directory String, uid String) String {
+    directory + "/" + uid + ".fido2"
+}
+
+// Reads the security keys of a user; none when there are none, an error
+// when the list is damaged.
+fn loadKeys(directory String, uid String) Result<Result<Store, Absent>, Exit> {
+    const data = readFile(keysPath(directory, uid), 4096) else {
+        return .Ok(.Err(.Nothing))
+    }
+    match parseStore(data) {
+        Ok(store): .Ok(.Ok(store))
+        Err(_): .Err(die("the security key list is damaged"))
+    }
+}
+
+fn storeKeys(
+    directory String,
+    uid String,
+    data bytes.Bytes,
+    present bool
+) bool {
+    const path = keysPath(directory, uid)
+    if !present return remove(path) || !exists(path)
+    const staged = path + ".tmp"
+    if !writeSecret(staged, data) return false
+    succeeded(linux.Rename(staged, path))
+}
+
+fn markKeys(uid String, count i32) void {
+    const name = uid + ".security-keys"
+    if count == 0 {
+        clearStatus(name)
+        return
+    }
+    writeStatus(name, signed(i64.From(count)) + "\n")
+}
+
+// Writes the security key list, also beside the recovery verifier when
+// there is one, and publishes how many keys there are.
+fn saveKeys(uid String, store Store) bool {
+    const count = store.Count()
+    var data = empty()
+    if count > 0 {
+        const serialized = store.Serialize() else {
+            return false
+        }
+        data = serialized
+    }
+    if !storeKeys(keysettings.StateDir(), uid, data, count > 0) return false
+    if hasVerifier(uid) {
+        if !storeKeys(verifierDir(), uid, data, count > 0) {
+            note("the security keys beside the verifier could not be written")
+        }
+    }
+    markKeys(uid, count)
+    true
+}
+
+fn clearKeys(uid String) bool {
+    saveKeys(uid, emptyStore($empty()))
+}
+
+// What the TPM seals for a user: the PIN itself, or, once a security key
+// is enrolled, the PIN mixed with the factor that key releases.
+struct Secret {
+    // Holds what is sealed: the PIN or the mixed value.
+    Value own bytes.Bytes
+    // Tells whether a security key takes part.
+    Keyed bool
+    // Holds the factor a security key released, empty otherwise.
+    Factor own bytes.Bytes
+
+    // Returns what to seal for a new PIN, mixed the same way.
+    fn With(self, pin bytes.Bytes) own bytes.Bytes {
+        if self.Keyed return mix(self.Factor, pin)
+        copyOf(pin)
+    }
+}
+
+fn secretFor(
+    directory String,
+    uid String,
+    pin bytes.Bytes
+) Result<Secret, Exit> {
+    const loaded = loadKeys(directory, uid) else problem {
+        return .Err(problem)
+    }
+    match loaded {
+        Ok(store): {
+            markKeys(uid, store.Count())
+            const factor = unlockFactor(store, uid) else failure {
+                return .Err(keyExit(failure))
+            }
+            const value = mix(factor, pin)
+            .Ok(Secret { Value = value Keyed = true Factor = factor })
+        }
+        Err(_): .Ok(
+            Secret { Value = copyOf(pin) Keyed = false Factor = empty() }
+        )
+    }
+}
+
+fn noteTier(line String) void {
+    writeStatus("tier", line)
+    // The status file above already tells the session; the saved copy only
+    // spares a TPM probe later.
+    if !writeSecretText(stateFile("tier"), line) {}
+}
+
+fn makeState() void {
+    // The directory may already be there.
+    discard linux.MakeDirectory(keysettings.StateDir(), 448)
+}
+
+fn sealForProvision(
+    uid String,
+    paths Paths,
+    sealed bytes.Bytes,
+    pin bytes.Bytes
+) Result<void, Exit> {
+    if portable() {
+        if tpmSeal(paths, sealed, pin) {
+            sealVerifier(uid, pin)
+        }
+        if !softSeal(uid, sealed, pin) {
+            return .Err(die("cannot write the portable wrap of the key"))
+        }
+        return .Ok
+    }
+    if tpmSeal(paths, sealed, pin) {
+        sealVerifier(uid, pin)
+        noteTier("tpm 4\n")
+        return .Ok
+    }
+    if keysettings.EnforceTPM() {
+        return .Err(
+            die(
+                "TPM seal failed and enforce_tpm set -- refusing to " +
+                "provision a PIN that cannot unlock"
+            )
+        )
+    }
+    if lengthOf(pin) < softMinimum() {
+        return .Err(
+            die(
+                "no TPM present: without the hardware lockout a short PIN " +
+                "is unsafe -- provide a passphrase of at least 12 " +
+                "characters"
+            )
+        )
+    }
+    if !softSeal(uid, sealed, pin) {
+        return .Err(
+            die("both TPM and software seal failed -- cannot secure the PIN")
+        )
+    }
+    note("no TPM -- provisioned at software tier (L1, passphrase-protected)")
+    noteTier("passphrase 12\n")
+    .Ok
+}
+
+// Creates the CE key of a new account, seals it under the PIN read from
+// standard input, wraps it under a new recovery code, encrypts the empty
+// home with it and prints the code.
+fn provision(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "provision needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    const home = needFlag(
+        arguments,
+        "--home",
+        "provision needs --home"
+    ) else problem {
+        return .Err(problem)
+    }
+    var lines = linesOf(readInput(256))
+    const pin = lines.Next()
+    if lengthOf(pin) < 4 return .Err(tooShort())
+    if text.ByteLen(home) >= 512 return .Err(die("home too long"))
+    const sealed = key.Generate() else {
+        return .Err(die("key generation failed"))
+    }
+    makeState()
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    match sealForProvision(uid, paths, sealed, pin) {
+        Ok: {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    const code = key.NewRecoveryCode() else {
+        return .Err(die("recovery-code generation failed"))
+    }
+    const blob = key.Wrap(sealed, bytes.FromText(code)) else {
+        return .Err(die("recovery wrap failed"))
+    }
+    if !writeSecret(stateFile(uid + ".recovery"), blob) {
+        return .Err(die("cannot write recovery blob"))
+    }
+    if !clearKeys(uid) {}
+    match setFscryptPolicy(home, sealed) {
+        Ok: {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    say(code + "\n")
+    .Ok(0)
+}
+
+fn verifyCode(uid String, code i32) i32 {
+    if code == 0 {
+        clearStatus(waitName(uid))
+        return 0
+    }
+    noteTPMFailure(uid, code)
+    1
+}
+
+fn verifyWith(pinFile String, public String, private String) i32 {
+    var parts = words("verify")
+    parts.Append(text.Copy(pinFile))
+    parts.Append(text.Copy(public))
+    parts.Append(text.Copy(private))
+    runTPM(parts)
+}
+
+// Checks the PIN on standard input; exit status 0 when it is right.
+fn verifyPIN(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "verify-pin needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    var lines = linesOf(readInput(256))
+    const typed = lines.Next()
+    const useVerifier = hasFlag(arguments, "--verifier")
+    var directory = keysettings.StateDir()
+    if useVerifier {
+        directory = verifierDir()
+    }
+    const secret = secretFor(directory, uid, typed) else problem {
+        return .Err(problem)
+    }
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    if !writeSecret(paths.PIN, secret.Value) return .Ok(1)
+    if useVerifier {
+        const code = verifyWith(
+            paths.PIN,
+            verifierPath(uid, "pub"),
+            verifierPath(uid, "priv")
+        )
+        if !remove(paths.PIN) {}
+        return .Ok(verifyCode(uid, code))
+    }
+    const code = verifyWith(paths.PIN, paths.Public, paths.Private)
+    if !remove(paths.PIN) {}
+    if code == 0 || code == lockoutExit() return .Ok(verifyCode(uid, code))
+    noteTPMFailure(uid, code)
+    match softUnsealCounted(uid, secret.Value) {
+        Ok(_): .Ok(0)
+        Err(_): .Ok(1)
+    }
+}
+
+// Prints the raw 32-byte CE key unsealed under the PIN on standard input,
+// for the PAM module.
+fn unseal(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "unseal needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    var lines = linesOf(readInput(256))
+    const typed = lines.Next()
+    const secret = secretFor(keysettings.StateDir(), uid, typed) else problem {
+        return .Err(problem)
+    }
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    if !writeSecret(paths.PIN, secret.Value) return .Ok(1)
+    const output = keysettings.ScratchDir() + "/.out." + uid + "." + processID()
+    var parts = words("unseal")
+    parts.Append(text.Copy(paths.PIN))
+    parts.Append(text.Copy(paths.Public))
+    parts.Append(text.Copy(paths.Private))
+    parts.Append(text.Copy(output))
+    const code = runTPM(parts)
+    if !remove(paths.PIN) {}
+    if code == 0 return .Ok(handOver(uid, output, secret.Value))
+    if !remove(output) {}
+    if code == lockoutExit() {
+        writeTPMWait(uid, true)
+        return .Ok(1)
+    }
+    noteTPMFailure(uid, code)
+    match softUnsealCounted(uid, secret.Value) {
+        Ok(opened): {
+            emit(opened)
+            .Ok(0)
+        }
+        Err(_): .Ok(1)
+    }
+}
+
+fn handOver(uid String, output String, pin bytes.Bytes) i32 {
+    const read = readFile(output, keySize())
+    if !remove(output) {}
+    const opened = read else {
+        return 1
+    }
+    if lengthOf(opened) != keySize() return 1
+    emit(opened)
+    if !hasVerifier(uid) {
+        sealVerifier(uid, pin)
+    }
+    clearStatus(waitName(uid))
+    0
+}
+
+fn deviceSubdirectories() texts.List {
+    var out = texts.NewList()
+    out.Append("log")
+    out.Append("cache")
+    out.Append("spool")
+    out
+}
+
+// Creates the DE key that protects /var/{log,cache,spool}, sealed to the
+// TPM with no PIN, or a root-only key file without one.
+fn provisionDevice() Result<i32, Exit> {
+    makeState()
+    const sealed = key.Generate() else {
+        return .Err(die("device key generation failed"))
+    }
+    const paths = pathsOf(keysettings.StateDir(), "device")
+    if tpmSeal(paths, sealed, empty()) {
+        note("device key sealed to TPM")
+        if portable() && !writeSecret(stateFile("device.key"), sealed) {
+            return .Err(die("cannot write device key"))
+        }
+    } else {
+        match sealDeviceSoft(sealed) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+    }
+    const subdirectories = deviceSubdirectories()
+    var index i32 = 0
+    while index < subdirectories.Len() {
+        if !setPolicyBestEffort("/var/" + subdirectories.At(index), sealed) {}
+        index += 1
+    }
+    .Ok(0)
+}
+
+fn sealDeviceSoft(sealed bytes.Bytes) Result<void, Exit> {
+    if keysettings.EnforceTPM() {
+        return .Err(
+            die(
+                "TPM seal failed and enforce_tpm set -- cannot provision " +
+                "the device key"
+            )
+        )
+    }
+    if !writeSecret(stateFile("device.key"), sealed) {
+        return .Err(die("cannot write device key"))
+    }
+    if !writeSecretText(stateFile("device.pub"), "L1\n") {}
+    note("no TPM -- device key at software tier (L1)")
+    .Ok
+}
+
+fn readKey(path String) Result<own bytes.Bytes, Absent> {
+    const read = readFile(path, keySize()) else {
+        return .Err(.Nothing)
+    }
+    if lengthOf(read) != keySize() return .Err(.Nothing)
+    .Ok(read)
+}
+
+fn unsealDevice() Result<own bytes.Bytes, Absent> {
+    const paths = pathsOf(keysettings.StateDir(), "device")
+    const output = keysettings.ScratchDir() + "/.out.device." + processID()
+    if !writeSecret(paths.PIN, empty()) {}
+    var parts = words("unseal")
+    parts.Append(text.Copy(paths.PIN))
+    parts.Append(text.Copy(paths.Public))
+    parts.Append(text.Copy(paths.Private))
+    parts.Append(text.Copy(output))
+    const code = runTPM(parts)
+    if !remove(paths.PIN) {}
+    if code == 0 {
+        const read = readKey(output)
+        if !remove(output) {}
+        return read
+    }
+    if !remove(output) {}
+    if !portable() return .Err(.Nothing)
+    const kept = readKey(stateFile("device.key")) else {
+        return .Err(.Nothing)
+    }
+    writeStatus("guest", "1\n")
+    .Ok(kept)
+}
+
+// Adds the DE key to the file system of the mount at boot, so its
+// encrypted directories open before anyone signs in.
+fn unlockDevice(arguments texts.List) Result<i32, Exit> {
+    var mount = "/var"
+    match flag(arguments, "--mount") {
+        Ok(value): {
+            mount = value
+        }
+        Err(_): {}
+    }
+    const privateFlags = linux.ReadOnlyFlag() | linux.NoFollowFlag()
+    var sealed = empty()
+    match linux.OpenFile(stateFile("device.priv"), privateFlags, 0) {
+        Ok(descriptor): {
+            linux.CloseDescriptor(descriptor)
+            const opened = unsealDevice() else {
+                return .Ok(1)
+            }
+            sealed = opened
+        }
+        Err(_): {
+            const read = readFile(stateFile("device.key"), keySize()) else {
+                return .Ok(0)
+            }
+            if lengthOf(read) != keySize() return .Ok(1)
+            sealed = read
+        }
+    }
+    if portable() {
+        writeStatus("portable", "1\n")
+    }
+    if text.ByteLen(mount) >= 512 return .Err(die("mount path too long"))
+    if addFscryptKey(mount, sealed) return .Ok(0)
+    .Ok(1)
+}
+
+// Unseals under the old PIN and seals again under the new one, both on
+// standard input.
+fn changePIN(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "change-pin needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    var lines = linesOf(readInput(512))
+    const old = lines.Next()
+    const fresh = lines.Next()
+    if lengthOf(fresh) < 4 return .Err(tooShort())
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    const secret = secretFor(keysettings.StateDir(), uid, old) else problem {
+        return .Err(problem)
+    }
+    const next = secret.With(fresh)
+    const sealed = unsealAny(uid, paths, secret.Value) else {
+        return .Ok(1)
+    }
+    if !resealAny(uid, paths, sealed, next) return .Ok(1)
+    sealVerifier(uid, next)
+    .Ok(0)
+}
+
+fn recoveryBlob(uid String) Result<own bytes.Bytes, Absent> {
+    readFile(stateFile(uid + ".recovery"), 128)
+}
+
+fn unwrapRecovered(
+    uid String,
+    code bytes.Bytes
+) Result<Result<own bytes.Bytes, Absent>, Exit> {
+    if lengthOf(code) >= 128 return .Err(die("recovery code too long"))
+    const blob = recoveryBlob(uid) else {
+        return .Ok(.Err(.Nothing))
+    }
+    const phrase = cSecret(code) else {
+        return .Ok(.Err(.Nothing))
+    }
+    match key.Unwrap(blob, phrase) {
+        Ok(opened): .Ok(.Ok(opened))
+        Err(_): .Ok(.Err(.Nothing))
+    }
+}
+
+// Opens the CE key with the recovery code and seals it under a new PIN,
+// both on standard input; the security keys are forgotten.
+fn recover(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "recover needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    var lines = linesOf(readInput(512))
+    const code = lines.Next()
+    const fresh = lines.Next()
+    if lengthOf(fresh) < 4 return .Err(tooShort())
+    const recovered = unwrapRecovered(uid, code) else problem {
+        return .Err(problem)
+    }
+    const sealed = recovered else {
+        return .Ok(1)
+    }
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    if !resealAny(uid, paths, sealed, fresh) return .Ok(1)
+    sealVerifier(uid, fresh)
+    if !clearKeys(uid) {
+        note("the security keys could not be removed")
+    }
+    .Ok(0)
+}
+
+// Prints the raw CE key opened with the recovery code on standard input.
+fn unwrapRecovery(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "unwrap-recovery needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    var lines = linesOf(readInput(512))
+    const code = lines.Next()
+    const recovered = unwrapRecovered(uid, code) else problem {
+        return .Err(problem)
+    }
+    const sealed = recovered else {
+        return .Ok(1)
+    }
+    emit(sealed)
+    .Ok(0)
+}
+
+// Lists the enrolled security keys as index, tab, name.
+fn securityKeys(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "security-keys needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    const loaded = loadKeys(keysettings.StateDir(), uid) else problem {
+        return .Err(problem)
+    }
+    const store = loaded else {
+        return .Ok(0)
+    }
+    var index i32 = 0
+    while index < store.Count() {
+        const opened = bytes.NewBuilder(128) else {
+            break
+        }
+        var line = opened
+        const number = bytes.FromText(signed(i64.From(index)) + "\t")
+        const fits = succeeded(line.Write(number)) &&
+            succeeded(line.Write(store.Entry(index).Name)) &&
+            succeeded(line.WriteByte(10))
+        index += 1
+        if !fits continue
+        const whole = line.Finish() else {
+            continue
+        }
+        emit(whole)
+    }
+    .Ok(0)
+}
+
+fn startingStore(uid String, secret Secret) Result<Store, Exit> {
+    if secret.Keyed {
+        const loaded = loadKeys(keysettings.StateDir(), uid) else problem {
+            return .Err(problem)
+        }
+        match loaded {
+            Ok(store): {
+                return .Ok(store)
+            }
+            Err(_): {}
+        }
+    }
+    const salt = bytes.Random(32) else {
+        return .Err(die("no randomness"))
+    }
+    .Ok(emptyStore($salt))
+}
+
+// Enrolls a security key: from then on the PIN alone no longer unseals
+// the key, the PIN and a plugged key together do.
+fn addSecurityKey(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "add-security-key needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    var name = "Security key"
+    match flag(arguments, "--name") {
+        Ok(value): {
+            name = value
+        }
+        Err(_): {}
+    }
+    var lines = linesOf(readInput(512))
+    const pin = lines.Next()
+    const devicePIN = lines.Next().Text() else {
+        return .Err(keyExit(.PINInvalid))
+    }
+    const known = secretFor(keysettings.StateDir(), uid, pin) else problem {
+        return .Err(problem)
+    }
+    var secret = known
+    if !secret.Keyed {
+        const factor = bytes.Random(32) else {
+            return .Err(die("no randomness"))
+        }
+        secret.Factor = factor
+    }
+    const started = startingStore(uid, secret) else problem {
+        return .Err(problem)
+    }
+    var store = started
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    const sealed = unsealAny(uid, paths, secret.Value) else {
+        return .Ok(1)
+    }
+    match enroll(&store, uid, secret.Factor, name, devicePIN) {
+        Ok: {}
+        Err(failure): {
+            return .Err(keyExit(failure))
+        }
+    }
+    if !saveKeys(uid, store) {
+        return .Err(die("cannot write the security key list"))
+    }
+    if secret.Keyed return .Ok(0)
+    const next = mix(secret.Factor, pin)
+    if !resealAny(uid, paths, sealed, next) {
+        if !clearKeys(uid) {}
+        return .Err(die("cannot seal the key with the security key"))
+    }
+    sealVerifier(uid, next)
+    if hasVerifier(uid) && !saveKeys(uid, store) {}
+    .Ok(0)
+}
+
+// Forgets one security key; with the last one gone the PIN alone seals
+// the key again.
+fn removeSecurityKey(arguments texts.List) Result<i32, Exit> {
+    const uid = needFlag(
+        arguments,
+        "--uid",
+        "remove-security-key needs --uid"
+    ) else problem {
+        return .Err(problem)
+    }
+    const given = needFlag(
+        arguments,
+        "--index",
+        "remove-security-key needs --index"
+    ) else problem {
+        return .Err(problem)
+    }
+    const parsed = texts.ParseUnsigned(given, 10, 64) else {
+        return .Err(die("bad index"))
+    }
+    var lines = linesOf(readInput(256))
+    const pin = lines.Next()
+    const loaded = loadKeys(keysettings.StateDir(), uid) else problem {
+        return .Err(problem)
+    }
+    const found = loaded else {
+        return .Err(keyExit(.Unknown))
+    }
+    var store = found
+    const count = u64.From(store.Count()) else {
+        return .Err(keyExit(.Unknown))
+    }
+    if parsed >= count return .Err(keyExit(.Unknown))
+    const index = i32.From(parsed) else {
+        return .Err(keyExit(.Unknown))
+    }
+    const secret = secretFor(keysettings.StateDir(), uid, pin) else problem {
+        return .Err(problem)
+    }
+    const paths = pathsOf(keysettings.StateDir(), uid)
+    const sealed = unsealAny(uid, paths, secret.Value) else {
+        return .Ok(1)
+    }
+    if store.Count() == 1 {
+        if !resealAny(uid, paths, sealed, pin) {
+            return .Err(
+                die(
+                    "this PIN is too short to protect the computer " +
+                    "without a security key"
+                )
+            )
+        }
+        sealVerifier(uid, pin)
+    }
+    store.Remove(index)
+    if !saveKeys(uid, store) {
+        return .Err(die("cannot write the security key list"))
+    }
+    .Ok(0)
+}

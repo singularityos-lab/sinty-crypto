@@ -1,0 +1,177 @@
+package pam_sinty
+
+import keysettings
+import linux
+import std.bytes
+import std.text
+import texts
+
+// What the recovery daemon said about a PIN.
+enum Verdict {
+    // The PIN is right.
+    Accepted
+    // The PIN is wrong, or the daemon failed to answer.
+    Refused
+    // No daemon listens; the module unseals by itself.
+    Absent
+}
+
+// Asks the recovery daemon to check the PIN, which an unprivileged caller
+// cannot do itself. Touching a security key can take a while.
+fn verifyWithDaemon(uid String, pin bytes.Bytes) Verdict {
+    var wait u64 = 6000
+    if hasSecurityKeys(uid) {
+        wait = 40000
+    }
+    const socket = keysettings.RecoverySocket()
+    const descriptor = linux.ConnectLocal(socket, wait) else {
+        return .Absent
+    }
+    const verdict = verifyOn(descriptor, uid, pin)
+    linux.CloseDescriptor(descriptor)
+    verdict
+}
+
+fn verifyOn(descriptor i32, uid String, pin bytes.Bytes) Verdict {
+    const message = joined("verify\n" + uid + "\n", pin) else {
+        return .Refused
+    }
+    if lengthOf(message) > 320 return .Refused
+    match linux.WriteAll(descriptor, message) {
+        Ok: {}
+        Err(_): {
+            return .Refused
+        }
+    }
+    const reply = linux.ReadSome(descriptor, 16) else {
+        return .Refused
+    }
+    if lengthOf(reply) < 2 return .Refused
+    const first = reply.At(0) else {
+        return .Refused
+    }
+    const second = reply.At(1) else {
+        return .Refused
+    }
+    if first == 79 && second == 75 return .Accepted
+    .Refused
+}
+
+// Tells the recovery daemon a session opened, so the screen can unlock
+// without the TPM for a while.
+fn armQuickUnlock(uid String) void {
+    const socket = keysettings.RecoverySocket()
+    const descriptor = linux.ConnectLocal(socket, 2000) else {
+        return
+    }
+    match linux.WriteAll(descriptor, bytes.FromText("arm\n" + uid + "\n")) {
+        Ok: {
+            // The reply only paces the daemon; its words change nothing.
+            discard linux.ReadSome(descriptor, 8)
+        }
+        Err(_): {}
+    }
+    linux.CloseDescriptor(descriptor)
+}
+
+// What the domain daemon said about a password.
+enum DomainVerdict {
+    // The domain controller accepted the password.
+    Online
+    // The cached credentials accepted it while the controller is away.
+    Offline
+    // The password is wrong.
+    Wrong
+    // The account is disabled.
+    Disabled
+    // The password expired.
+    Expired
+    // Only the controller can decide, and it cannot be reached.
+    NeedsNetwork
+    // The controller failed to prove who it is.
+    Untrusted
+    // A local account already uses the name.
+    Conflict
+    // The daemon is missing or answered something else.
+    Failed
+}
+
+fn domainLogin(user String, password bytes.Bytes) DomainVerdict {
+    const socket = keysettings.DomainSocket()
+    const descriptor = linux.ConnectLocal(socket, 60000) else {
+        return .Failed
+    }
+    const verdict = loginOn(descriptor, user, password)
+    linux.CloseDescriptor(descriptor)
+    verdict
+}
+
+fn loginOn(descriptor i32, user String, password bytes.Bytes) DomainVerdict {
+    const message = joined("login\n" + user + "\n", password) else {
+        return .Wrong
+    }
+    if lengthOf(message) > 1024 return .Wrong
+    match linux.WriteAll(descriptor, message) {
+        Ok: {}
+        Err(_): {
+            return .Failed
+        }
+    }
+    verdictOf(replyLine(descriptor))
+}
+
+fn replyLine(descriptor i32) String {
+    const opened = bytes.NewBuilder(64) else {
+        return ""
+    }
+    var out = opened
+    var got u64 = 0
+    var ended = false
+    while got < 64 && !ended {
+        const part = linux.ReadSome(descriptor, 64 - got) else {
+            break
+        }
+        const size = lengthOf(part)
+        if size == 0 break
+        var index u64 = 0
+        while index < size {
+            const value = part.At(index) else {
+                break
+            }
+            if value == 10 {
+                ended = true
+            }
+            index += 1
+        }
+        // The builder holds 64 bytes and `size` is at most what is left.
+        discard out.Write(part)
+        got += size
+    }
+    const done = out.Finish() else {
+        return ""
+    }
+    const line = done.Text() else {
+        return ""
+    }
+    var trimmed = text.Copy(line)
+    while text.EndsWith(trimmed, "\n") {
+        trimmed = text.Copy(texts.Slice(trimmed, 0, text.ByteLen(trimmed) - 1))
+    }
+    trimmed
+}
+
+fn verdictOf(reply String) DomainVerdict {
+    if reply == "OK online" return .Online
+    if reply == "OK offline" return .Offline
+    if reply == "ERR Wrong" return .Wrong
+    if reply == "ERR Disabled" return .Disabled
+    refusalOf(reply)
+}
+
+fn refusalOf(reply String) DomainVerdict {
+    if reply == "ERR Expired" return .Expired
+    if reply == "ERR NeedsNetwork" return .NeedsNetwork
+    if reply == "ERR Untrusted" return .Untrusted
+    if reply == "ERR Conflict" return .Conflict
+    .Failed
+}

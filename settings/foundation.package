@@ -1,0 +1,6 @@
+format foundation.package/v1
+name sinty.keysettings
+version 1.0.0
+language 1
+fcs strict
+source src

@@ -1,0 +1,162 @@
+package pam_sinty
+
+import keysettings
+import pam
+import std.bytes
+import std.text
+import users
+
+fn alphanumeric(value u64) bool {
+    (value >= 48 && value <= 57) || (value >= 65 && value <= 90) ||
+        (value >= 97 && value <= 122)
+}
+
+fn domainName(user String) bool {
+    const data = bytes.FromText(user)
+    const size = lengthOf(data)
+    if size == 0 || size > 64 return false
+    var index u64 = 0
+    while index < size {
+        const value = data.At(index) else {
+            return false
+        }
+        const plain = alphanumeric(value)
+        if index == 0 && !plain return false
+        if !plain && value != 46 && value != 95 && value != 45 return false
+        index += 1
+    }
+    true
+}
+
+fn lowered(user String) String {
+    const data = bytes.FromText(user)
+    const opened = bytes.NewBuilder(lengthOf(data)) else {
+        return ""
+    }
+    var out = opened
+    var index u64 = 0
+    while index < lengthOf(data) {
+        const read = data.At(index) else {
+            return ""
+        }
+        var value = read
+        if value >= 65 && value <= 90 {
+            value += 32
+        }
+        // The builder holds every byte of the name.
+        discard out.WriteByte(value)
+        index += 1
+    }
+    const done = out.Finish() else {
+        return ""
+    }
+    const name = done.Text() else {
+        return ""
+    }
+    text.Copy(name)
+}
+
+// Tells whether the name signs in through the organisation's domain: the
+// machine joined one, and the name is not a local account unless the
+// domain made that account.
+fn domainUser(user String) bool {
+    if !domainName(user) return false
+    if !exists(keysettings.DomainDir() + "/join.json") return false
+    match users.Lookup(user) {
+        Ok(_): {}
+        Err(_): {
+            return true
+        }
+    }
+    exists(keysettings.DomainDir() + "/accounts/" + lowered(user))
+}
+
+fn refusal(handle pam.Handle, message String) i32 {
+    // The message explains the refusal; the refusal stands without it.
+    discard handle.Warn(message)
+    pam.AuthError()
+}
+
+fn domainRefusal(handle pam.Handle, user String, verdict DomainVerdict) i32 {
+    match verdict {
+        Online: pam.Success()
+        Offline: pam.Success()
+        Failed: {
+            match users.Lookup(user) {
+                Ok(_): pam.Success()
+                Err(_): pam.AuthInfoUnavailable()
+            }
+        }
+        Wrong: pam.AuthError()
+        Disabled: refusal(handle, "This account is disabled.")
+        Expired: refusal(
+            handle,
+            "The password has expired. Change it on a device connected to " +
+            "your organisation."
+        )
+        NeedsNetwork: refusal(
+            handle,
+            "Connect to your organisation's network to sign in."
+        )
+        Untrusted: refusal(
+            handle,
+            "The domain controller could not prove who it is."
+        )
+        Conflict: refusal(handle, "A local account already uses this name.")
+    }
+}
+
+fn online(verdict DomainVerdict) bool {
+    match verdict {
+        Online: true
+        _: false
+    }
+}
+
+// Unseals with the domain password. After a password change made
+// elsewhere the key is still wrapped under the old one, which the user
+// gives once to rewrap it.
+fn domainKey(
+    handle pam.Handle,
+    uid String,
+    password bytes.Bytes,
+    verdict DomainVerdict
+) Result<own bytes.Bytes, i32> {
+    match unseal(uid, password) {
+        Ok(key): {
+            return .Ok(key)
+        }
+        Err(_): {}
+    }
+    if !online(verdict) return .Err(pam.AuthError())
+    // The prompt that follows asks for the same thing.
+    discard handle.Tell(
+        "Your password was changed. Enter the previous one to unlock your " +
+        "files."
+    )
+    const old = handle.Ask("Previous password: ") else {
+        return .Err(pam.ConversationError())
+    }
+    if !changePin(uid, old, password) return .Err(pam.AuthError())
+    const key = unseal(uid, password) else {
+        return .Err(pam.AuthError())
+    }
+    .Ok(key)
+}
+
+fn domainAuthenticate(handle pam.Handle, user String) i32 {
+    const password = handle.Ask("Password: ") else {
+        return pam.ConversationError()
+    }
+    const verdict = domainLogin(user, password)
+    const refused = domainRefusal(handle, user, verdict)
+    if refused != pam.Success() return refused
+    const account = users.Lookup(user) else {
+        return pam.UserUnknown()
+    }
+    if accountLocked(user) return pam.AuthError()
+    const key = domainKey(handle, account.Uid, password, verdict) else code {
+        return code
+    }
+    keep(handle, key)
+}

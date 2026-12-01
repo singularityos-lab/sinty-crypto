@@ -1,0 +1,105 @@
+package main
+
+import linux
+import std.bytes
+import std.io
+import std.text
+import texts
+
+// Ends the helper with a message on standard error, as every failure that
+// is not a plain "no" does.
+struct Fatal {
+    // Holds the message, without the program name.
+    Message String
+}
+
+fn fatal(message String) Fatal {
+    Fatal { Message = text.Copy(message) }
+}
+
+fn say(line String) void {
+    // Standard output is the answer; nothing is left to do when it is gone.
+    discard io.WriteStdoutText(line + "\n")
+}
+
+fn complain(line String) void {
+    // Standard error carries only diagnostics.
+    discard io.WriteStderrText("sintykey-tpm: " + line + "\n")
+}
+
+// Reads at most `limit` bytes of a file, as the secrets and blobs handed
+// to the helper are small.
+fn readFile(path String, limit u64) Result<own bytes.Bytes, Fatal> {
+    const descriptor = linux.OpenToRead(path) else {
+        return .Err(fatal("open " + path))
+    }
+    const opened = bytes.NewBuilder(limit) else {
+        linux.CloseDescriptor(descriptor)
+        return .Err(fatal("open " + path))
+    }
+    var builder = opened
+    var got u64 = 0
+    while got < limit {
+        const part = linux.ReadSome(descriptor, limit - got) else {
+            break
+        }
+        const size = part.Len() else {
+            break
+        }
+        if size == 0 break
+        // The builder holds `limit` bytes and `size` is at most what is left.
+        discard builder.Write(part)
+        got += size
+    }
+    linux.CloseDescriptor(descriptor)
+    const whole = builder.Finish() else {
+        return .Err(fatal("open " + path))
+    }
+    .Ok(whole)
+}
+
+// Writes a secret file with mode 0600, all of it, and makes it reach the
+// disk: a short write or a lost fsync would leave a sealed blob that can
+// never unseal while the seal reported success.
+fn writeSecret(path String, data bytes.Bytes) Result<void, Fatal> {
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.TruncateFlag()
+    const descriptor = linux.OpenFile(path, flags, 384) else {
+        return .Err(fatal("create " + path))
+    }
+    match linux.WriteAll(descriptor, data) {
+        Ok: {}
+        Err(_): {
+            linux.CloseDescriptor(descriptor)
+            return .Err(fatal("write " + path))
+        }
+    }
+    match linux.SyncDescriptor(descriptor) {
+        Ok: {}
+        Err(_): {
+            linux.CloseDescriptor(descriptor)
+            return .Err(fatal("fsync " + path))
+        }
+    }
+    linux.CloseDescriptor(descriptor)
+    .Ok
+}
+
+fn present(path String) bool {
+    const descriptor = linux.OpenToInspect(path) else {
+        return false
+    }
+    linux.CloseDescriptor(descriptor)
+    true
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn decimal(value u64) String {
+    texts.FormatUnsigned(value, 10)
+}

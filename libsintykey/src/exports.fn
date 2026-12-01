@@ -1,0 +1,234 @@
+package libsintykey
+
+import key
+import std.bytes
+import std.text
+
+fn noSystem() i32 {
+    -38
+}
+
+fn inputOutput() i32 {
+    -5
+}
+
+fn invalid() i32 {
+    -22
+}
+
+fn denied() i32 {
+    -13
+}
+
+fn noSpace() i32 {
+    -28
+}
+
+fn secretLimit() usize {
+    4096
+}
+
+// Reads a NUL-terminated C string of at most `secretLimit` bytes.
+fn secretOf(secret *const u8) Option<own bytes.Bytes> {
+    if isNull(secret) return .None
+    var size usize = 0
+    var ended = false
+    while size < secretLimit() && !ended {
+        // Reading stops at the terminator and never passes the limit.
+        // SAFETY: the C caller passes a NUL-terminated string.
+        unsafe {
+            if *(secret + size) == 0 {
+                ended = true
+            }
+        }
+        if !ended {
+            size += 1
+        }
+    }
+    if !ended return .None
+    const read = bytes.CopyFromRaw(secret, u64.From(size)) else {
+        return .None
+    }
+    .Some(read)
+}
+
+fn failureCode(failure key.Failure) i32 {
+    match failure {
+        Unavailable: inputOutput()
+        Invalid: invalid()
+        Wrong: denied()
+    }
+}
+
+// Generates a fresh random CE master key into `out`, 32 bytes.
+//
+// SAFETY: `out` is null or holds 32 writable bytes.
+extern c fn Generate(out *u8) i32 as sintykey_generate {
+    if isNull(out) return invalid()
+    const fresh = key.Generate() else {
+        return inputOutput()
+    }
+    match fresh.CopyToRaw(out, key.KeySize()) {
+        Ok: 0
+        Err(_): inputOutput()
+    }
+}
+
+// Writes a NUL-terminated recovery code into `out`, which holds at least
+// 40 bytes.
+//
+// SAFETY: `out` is null or holds `capacity` writable bytes.
+extern c fn RecoveryGenerate(
+    out *u8,
+    capacity usize
+) i32 as sintykey_recovery_generate {
+    if isNull(out) || capacity < 40 return invalid()
+    const code = key.NewRecoveryCode() else {
+        return inputOutput()
+    }
+    const opened = bytes.NewBuilder(text.ByteLen(code) + 1) else {
+        return inputOutput()
+    }
+    var terminated = opened
+    // The builder holds the code and its terminator.
+    discard terminated.Write(bytes.FromText(code))
+    // See above.
+    discard terminated.WriteByte(0)
+    const whole = terminated.Finish() else {
+        return inputOutput()
+    }
+    match whole.CopyToRaw(out, text.ByteLen(code) + 1) {
+        Ok: 0
+        Err(_): noSpace()
+    }
+}
+
+// Wraps the 32-byte key under a recovery secret into `blob`, whose
+// capacity `size` holds on entry and whose used length it holds on
+// return.
+//
+// SAFETY: every pointer is null or valid: `source` for 32 bytes, `secret`
+// up to its NUL, `size` for one value and `blob` for `*size` bytes.
+extern c fn RecoveryWrap(
+    source *const u8,
+    secret *const u8,
+    blob *u8,
+    size *usize
+) i32 as sintykey_recovery_wrap {
+    if isNull(source) || isNull(blob) || isNull(size) return invalid()
+    var capacity usize = 0
+    // SAFETY: `size` is a live pointer the caller owns for this call.
+    unsafe {
+        capacity = *size
+    }
+    if u64.From(capacity) < key.BlobSize() return noSpace()
+    const plain = bytes.CopyFromRaw(source, key.KeySize()) else {
+        return invalid()
+    }
+    const opened = secretOf(secret)
+    match opened {
+        Some(phrase): {
+            const wrapped = key.Wrap(plain, phrase) else problem {
+                return failureCode(problem)
+            }
+            match wrapped.CopyToRaw(blob, key.BlobSize()) {
+                Ok: {}
+                Err(_): {
+                    return inputOutput()
+                }
+            }
+            const used = usize.From(key.BlobSize())
+            // SAFETY: see above.
+            unsafe {
+                *size = used
+            }
+            0
+        }
+        None: invalid()
+    }
+}
+
+// Opens a recovery blob with its secret and writes the 32-byte key into
+// `out`; a wrong secret is -EACCES.
+//
+// SAFETY: every pointer is null or valid: `blob` for `size` bytes, `secret`
+// up to its NUL and `out` for 32 bytes.
+extern c fn RecoveryUnwrap(
+    blob *const u8,
+    size usize,
+    secret *const u8,
+    out *u8
+) i32 as sintykey_recovery_unwrap {
+    if isNull(blob) || isNull(out) return invalid()
+    if u64.From(size) != key.BlobSize() return invalid()
+    const sealed = bytes.CopyFromRaw(blob, key.BlobSize()) else {
+        return invalid()
+    }
+    match secretOf(secret) {
+        Some(phrase): {
+            const plain = key.Unwrap(sealed, phrase) else problem {
+                return failureCode(problem)
+            }
+            match plain.CopyToRaw(out, key.KeySize()) {
+                Ok: 0
+                Err(_): inputOutput()
+            }
+        }
+        None: invalid()
+    }
+}
+
+// Seals a key to the TPM; the in-process seal is not provided, as the
+// sintykey helper owns every TPM operation.
+//
+// SAFETY: the pointers are not read.
+extern c fn TPMSeal(
+    source *const u8,
+    pin *const u8,
+    path *const u8
+) i32 as sintykey_tpm_seal {
+    noSystem()
+}
+
+// Unseals a key from the TPM; see `TPMSeal`.
+//
+// SAFETY: the pointers are not read.
+extern c fn TPMUnseal(
+    path *const u8,
+    pin *const u8,
+    out *u8
+) i32 as sintykey_tpm_unseal {
+    noSystem()
+}
+
+// Reseals a key to the TPM; see `TPMSeal`.
+//
+// SAFETY: the pointers are not read.
+extern c fn TPMReseal(
+    path *const u8,
+    source *const u8,
+    pin *const u8
+) i32 as sintykey_tpm_reseal {
+    noSystem()
+}
+
+// Checks a PIN through `TPMUnseal`.
+//
+// SAFETY: the pointers are not read.
+extern c fn VerifyPIN(
+    path *const u8,
+    pin *const u8
+) i32 as sintykey_verify_pin {
+    noSystem()
+}
+
+// Changes a PIN through `TPMUnseal` and `TPMReseal`.
+//
+// SAFETY: the pointers are not read.
+extern c fn ChangePIN(
+    path *const u8,
+    previous *const u8,
+    next *const u8
+) i32 as sintykey_change_pin {
+    noSystem()
+}

@@ -1,0 +1,14 @@
+format foundation.package/v1
+name pam_sinty
+version 1.0.0
+language 1
+fcs strict
+source src
+native_library c
+native_name pam_sinty
+native_link pam target linux
+dependency sinty.keysettings 1.0.0 path ../settings
+dependency pam ^0.1.0 registry foundation
+dependency linux ^0.1.47 registry foundation
+dependency users ^0.1.1 registry foundation
+dependency texts ^0.1.10 registry foundation

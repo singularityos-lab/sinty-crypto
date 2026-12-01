@@ -11,20 +11,36 @@ a login with, and the TPM throttles repeated wrong PINs.
 
 ## Components
 
-- `libsintykey/`: creates a per-user encryption key, seals it in the TPM under the
-  PIN, and keeps a recovery copy sealed under a recovery secret (Argon2id and
-  XChaCha20-Poly1305) for the forgotten-PIN case.
+- `cmd/`: the `sintykey` command, the single place that handles key material:
+  provisioning, PIN checks and changes, recovery, security keys, the
+  bootloader lock and the dm-verity toggle.
+- `tpm/`: `sintykey-tpm`, which seals and unseals the key in the TPM. See
+  [tpm/README.md](tpm/README.md).
+- `core/`: key generation, the recovery code and the software seal, shared by
+  the command and the library.
+- `libsintykey/`: the same operations as a C library, `libsintykey.so.1` and
+  `libsintykey.a`, with `libsintykey.h` and a Vala binding.
 - `pam_sinty/`: the PAM module. A correct PIN unseals the key and starts the
   session, in place of pam_unix in greetd, login, lock and polkit. On a device
   joined to a domain, a user unknown here or created by sinty-domaind signs in
   with the domain password: sinty-domaind checks it, and the home is sealed
   with that password in place of a PIN. When the password was changed
   elsewhere, the module asks for the previous one once and re-seals the home.
+- `settings/`: the paths and policies fixed at build time, such as where the
+  sealed keys live and whether provisioning needs a TPM. A program that runs
+  inside PAM takes none of them from the environment.
 
 ## Build
 
-`libsintykey` is pure Zig (std.crypto, no libsodium); `pam_sinty` links libpam.
-Requires Zig 0.16.
+```sh
+make
+make test
+make install DESTDIR=...
+```
+
+Requires the [Foundation](https://github.com/mirkobrombin/foundation-lang) SDK
+and the `foundation` package tool, libpam with its headers, and OpenSSL 3.2 or
+later for libcrypto.
 
 ## License
 

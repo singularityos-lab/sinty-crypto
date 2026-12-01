@@ -1,0 +1,9 @@
+format foundation.package/v1
+name sinty.keytpm
+version 1.0.0
+language 1
+fcs strict
+source src
+dependency tpm2 ^0.1.0 registry foundation
+dependency linux ^0.1.47 registry foundation
+dependency texts ^0.1.10 registry foundation

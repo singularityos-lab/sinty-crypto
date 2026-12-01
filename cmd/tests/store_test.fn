@@ -1,0 +1,47 @@
+package main
+
+import std.bytes
+
+test "a security key list survives writing and reading back" {
+    var store = emptyStore(bytes.FromText("0123456789abcdef0123456789abcdef"))
+    store.Add(Entry {
+        Credential = bytes.FromText("credential")
+        Name = bytes.FromText("Desk key")
+        Nonce = bytes.FromText("abcdefghijklmnopqrstuvwx")
+        Sealed = bytes.FromText(
+            "0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+    })
+    const written = store.Serialize() else {
+        expect(false)
+        return
+    }
+    const read = parseStore(written) else {
+        expect(false)
+        return
+    }
+    expect(read.Count() == 1)
+    const name = read.Entry(0).Name.Text() else {
+        expect(false)
+        return
+    }
+    expect(name == "Desk key")
+    const damaged = sliceOf(written, 0, lengthOf(written) - 1)
+    var refused = false
+    match parseStore(damaged) {
+        Ok(_): {}
+        Err(_): {
+            refused = true
+        }
+    }
+    expect(refused)
+}
+
+test "the retry wait doubles from the fourth failure up to an hour" {
+    expect(tryWait(2) == 0)
+    expect(tryWait(3) == 5)
+    expect(tryWait(4) == 10)
+    expect(tryWait(12) == 2560)
+    expect(tryWait(13) == 3600)
+    expect(tryWait(40) == 3600)
+}

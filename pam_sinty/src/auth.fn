@@ -1,0 +1,127 @@
+package pam_sinty
+
+import keysettings
+import linux
+import pam
+import std.bytes
+import std.text
+import texts
+import users
+
+fn dataKey() String {
+    "sinty_ce_key"
+}
+
+// Tells whether an administrator locked the account, which puts `!`
+// before the shadow password. A shadow entry that cannot be read counts
+// as locked: a lock check that fails open would let a locked user in.
+fn accountLocked(user String) bool {
+    const password = users.ShadowPassword(user) else {
+        return true
+    }
+    text.StartsWith(password, "!")
+}
+
+fn keep(handle pam.Handle, key bytes.Bytes) i32 {
+    const code = handle.Keep(dataKey(), key)
+    if code == pam.Success() || code == pam.BufferError() return code
+    pam.AuthError()
+}
+
+fn authenticate(handle pam.Handle, arguments texts.List) i32 {
+    const user = handle.User() else {
+        return pam.UserUnknown()
+    }
+    const verify = pam.HasArgument(arguments, "verify")
+    if linux.User() == 0 && !verify && domainUser(user) {
+        return domainAuthenticate(handle, user)
+    }
+    const account = users.Lookup(user) else {
+        return pam.UserUnknown()
+    }
+    if accountLocked(user) {
+        diagnose("auth user=" + user + " REFUSED: account locked")
+        return pam.AuthError()
+    }
+    if user == keysettings.BadgeUser() return badgeAuthenticate(handle)
+    const pin = handle.Ask("PIN: ") else {
+        return pam.ConversationError()
+    }
+    if hasSecurityKeys(account.Uid) {
+        // The hint is advice; a conversation that cannot show it changes
+        // nothing.
+        discard handle.Tell("Touch your security key.")
+    }
+    if linux.User() != 0 || verify {
+        match verifyWithDaemon(account.Uid, pin) {
+            Accepted: {
+                return pam.Success()
+            }
+            Refused: {
+                return pam.AuthError()
+            }
+            Absent: {}
+        }
+    }
+    const key = unseal(account.Uid, pin) else {
+        return pam.AuthError()
+    }
+    const kept = keep(handle, key)
+    if kept != pam.Success() return kept
+    diagnose("auth user=" + user + " pid=" + processID() + " stashed-key ok")
+    pam.Success()
+}
+
+// A name that is not UTF-8 has no shadow entry this module can read, so
+// it counts as locked like any other unreadable entry.
+fn checkAccount(handle pam.Handle) i32 {
+    const user = handle.User() else code {
+        if code == pam.UserUnknown() return pam.AccountExpired()
+        return pam.UserUnknown()
+    }
+    if accountLocked(user) return pam.AccountExpired()
+    pam.Success()
+}
+
+fn takeTicket() Result<own bytes.Bytes, Absent> {
+    const flags = linux.ReadOnlyFlag() | linux.NoFollowFlag()
+    const path = keysettings.BadgeTicket()
+    const descriptor = linux.OpenFile(path, flags, 0) else {
+        return .Err(.Nothing)
+    }
+    // A ticket that cannot be removed is still read once here.
+    discard linux.RemovePath(path)
+    const read = linux.ReadSome(descriptor, 66)
+    linux.CloseDescriptor(descriptor)
+    const data = read else {
+        return .Err(.Nothing)
+    }
+    const size = lengthOf(data)
+    if size == 64 return .Ok(data)
+    if size != 65 return .Err(.Nothing)
+    const last = data.At(64) else {
+        return .Err(.Nothing)
+    }
+    if last != 10 return .Err(.Nothing)
+    const ticket = data.Slice(0, 64) else {
+        return .Err(.Nothing)
+    }
+    .Ok(ticket)
+}
+
+// Signs the badge user in with the one-time ticket the badge reader left,
+// which only a root caller may consume.
+fn badgeAuthenticate(handle pam.Handle) i32 {
+    if linux.User() != 0 && linux.EffectiveUser() != 0 {
+        return pam.AuthError()
+    }
+    const given = handle.Ask("PIN: ") else {
+        return pam.ConversationError()
+    }
+    const wanted = takeTicket() else {
+        return pam.AuthError()
+    }
+    if lengthOf(given) != 64 return pam.AuthError()
+    if !bytes.ConstantTimeEqual(given, wanted) return pam.AuthError()
+    pam.Success()
+}

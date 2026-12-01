@@ -1,0 +1,87 @@
+package keysettings
+
+// Names the directory of the sealed blobs and the key state.
+fn StateDir() String {
+    "/var/lib/sinty"
+}
+
+// Names the root-only tmpfs directory for transient plaintext secrets.
+fn ScratchDir() String {
+    "/run/sintykey"
+}
+
+// Names the world-readable directory of unlock status files.
+fn StatusDir() String {
+    "/run/sinty-key"
+}
+
+// Names the TPM helper.
+fn TPMProgram() String {
+    "/usr/libexec/sintykey-tpm"
+}
+
+// Tells whether provisioning must set an fscrypt policy.
+fn EnforceFscrypt() bool {
+    true
+}
+
+// Tells whether provisioning must seal to a working TPM. Off, a machine
+// without one provisions with the software seal and its throttle.
+fn EnforceTPM() bool {
+    false
+}
+
+// Lists, comma-separated, the SHA-256 PCRs sealed keys are bound to.
+fn SealPCRs() String {
+    ""
+}
+
+// Names the sinty-domaind state directory.
+fn DomainDir() String {
+    "/var/lib/sinty-domaind"
+}
+
+// Names the sinty-domaind sign-in socket.
+fn DomainSocket() String {
+    "/run/sinty-domaind.sock"
+}
+
+// Tells whether fscrypt diagnostics go to .dbg files; never in a
+// release image.
+fn DebugDiagnostics() bool {
+    false
+}
+
+// Names an inherited descriptor used as the only security key in tests,
+// or -1.
+fn SecurityKeyTestDescriptor() i32 {
+    -1
+}
+
+// Names the key helper the PAM module runs, at a fixed path because a PAM
+// stack must not search PATH.
+fn KeyProgram() String {
+    "/usr/bin/sintykey"
+}
+
+// Names the socket of the recovery daemon, which verifies a PIN for an
+// unprivileged caller and arms quick unlock.
+fn RecoverySocket() String {
+    "/run/sinty-recoverd.sock"
+}
+
+// Names the user that signs in with a one-time badge ticket.
+fn BadgeUser() String {
+    "sinty-badge"
+}
+
+// Names the one-time ticket the badge user signs in with.
+fn BadgeTicket() String {
+    "/run/sinty-badge/ticket"
+}
+
+// Names the file the PAM module appends its diagnostics to when
+// `DebugDiagnostics` is on.
+fn DiagnosticsLog() String {
+    "/var/lib/sinty/.dbg-crown"
+}

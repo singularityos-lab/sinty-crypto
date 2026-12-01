@@ -1,0 +1,1016 @@
+package main
+
+import std.bytes
+import std.text
+import texts
+import tpm2
+
+fn lockIndex() u64 {
+    25165825
+}
+
+fn lockCounterIndex() u64 {
+    25165826
+}
+
+fn verityIndex() u64 {
+    25165827
+}
+
+fn keyCounterFirst() u64 {
+    25231360
+}
+
+fn keyCounterLast() u64 {
+    25296895
+}
+
+fn stateUnlocked() u64 {
+    165
+}
+
+fn stateLocked() u64 {
+    0
+}
+
+fn verityOff() u64 {
+    165
+}
+
+fn verityOn() u64 {
+    0
+}
+
+fn lockSize() u64 {
+    16
+}
+
+fn lockoutCounterProperty() u64 {
+    526
+}
+
+fn maxAuthFailProperty() u64 {
+    527
+}
+
+fn lockoutIntervalProperty() u64 {
+    528
+}
+
+fn nvAttributes(counter bool) u64 {
+    var attributes u64 = 2 | 131072 | 4 | 262144 | 33554432
+    if counter {
+        attributes = attributes | 16
+    }
+    attributes
+}
+
+fn lockMagic() own bytes.Bytes {
+    bytes.FromText("SKLK")
+}
+
+// One run of the helper: the TPM and whether it refused for lockout.
+struct Helper {
+    chip own tpm2.TPM
+    lockedOut bool
+
+    fn noteLockout(&self, problem tpm2.Error) void {
+        match problem {
+            Response(code): {
+                if tpm2.IsLockout(code) {
+                    self.lockedOut = true
+                }
+            }
+            _: {}
+        }
+    }
+
+    // Returns the persistent storage parent at 0x81000001, creating it in
+    // the endorsement hierarchy the first time. The endorsement seed is
+    // set by the manufacturer and survives an owner clear, so the primary
+    // and every blob sealed under it stay valid across reboots.
+    fn ensurePrimary(&self) Result<u64, Fatal> {
+        match self.chip.ReadPublic(persistentPrimary()) {
+            Ok(_): {
+                return .Ok(persistentPrimary())
+            }
+            Err(_): {}
+        }
+        const template = tpm2.StorageTemplate() else problem {
+            return .Err(failed("createprimary", problem))
+        }
+        const transient = self.chip.CreatePrimary(
+            tpm2.Endorsement(),
+            template
+        ) else problem {
+            return .Err(failed("createprimary", problem))
+        }
+        match self.chip.EvictControl(transient, persistentPrimary()) {
+            Ok: {}
+            Err(problem): {
+                return .Err(failed("evictcontrol", problem))
+            }
+        }
+        // The transient copy is no longer needed once persisted.
+        discard self.chip.FlushContext(transient)
+        .Ok(persistentPrimary())
+    }
+
+    fn runPolicy(
+        &self,
+        &session tpm2.PolicySession,
+        selection bytes.Bytes
+    ) Result<void, Fatal> {
+        match self.chip.PolicyAuthValue(&session) {
+            Ok: {}
+            Err(problem): {
+                return .Err(failed("policy authvalue", problem))
+            }
+        }
+        match self.chip.PolicyPCR(session, selection) {
+            Ok: .Ok
+            Err(problem): .Err(failed("policy pcr", problem))
+        }
+    }
+
+    fn policyDigest(
+        &self,
+        selection bytes.Bytes
+    ) Result<own bytes.Bytes, Fatal> {
+        const startedRead = self.chip.StartPolicy(true) else problem {
+            return .Err(failed("start trial session", problem))
+        }
+        var session = startedRead
+        match self.runPolicy(&session, selection) {
+            Ok: {}
+            Err(problem): {
+                // The trial session is ended before failing.
+                discard self.chip.FlushContext(session.Handle)
+                return .Err(problem)
+            }
+        }
+        const digest = self.chip.PolicyGetDigest(session) else problem {
+            // See above.
+            discard self.chip.FlushContext(session.Handle)
+            return .Err(failed("policy getdigest", problem))
+        }
+        // The digest is read; the trial session has no further use.
+        discard self.chip.FlushContext(session.Handle)
+        .Ok(digest)
+    }
+
+    fn seal(
+        &self,
+        keyFile String,
+        pinFile String,
+        publicOut String,
+        privateOut String
+    ) Result<i32, Fatal> {
+        const primary = self.ensurePrimary() else problem {
+            return .Err(problem)
+        }
+        const key = readFile(keyFile, 256) else problem {
+            return .Err(problem)
+        }
+        const pin = readFile(pinFile, 256) else problem {
+            return .Err(problem)
+        }
+        match authorization(pin) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        if lengthOf(key) > 128 return .Err(fatal("key too long to seal"))
+        var policy = tpm2.Nothing()
+        const mask = sealPCRs()
+        if mask != 0 {
+            const selection = tpm2.PCRSelection(mask) else problem {
+                return .Err(failed("policy pcr", problem))
+            }
+            const digest = self.policyDigest(selection) else problem {
+                return .Err(problem)
+            }
+            policy = digest
+        }
+        const template = tpm2.SealTemplate(policy) else problem {
+            return .Err(failed("create(seal)", problem))
+        }
+        const created = self.chip.Create(
+            primary,
+            pin,
+            key,
+            template
+        ) else problem {
+            return .Err(failed("create(seal)", problem))
+        }
+        match writeSecret(publicOut, created.Public) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match writeSecret(privateOut, created.Private) {
+            Ok: .Ok(0)
+            Err(problem): .Err(problem)
+        }
+    }
+
+    fn unsealLoaded(
+        &self,
+        loaded tpm2.Loaded,
+        public tpm2.Public,
+        pin bytes.Bytes
+    ) Result<Option<own bytes.Bytes>, Fatal> {
+        if public.PolicySize == 0 {
+            match self.chip.Unseal(loaded.Handle, pin) {
+                Ok(data): {
+                    return .Ok(.Some(data))
+                }
+                Err(problem): {
+                    self.noteLockout(problem)
+                    return .Ok(.None)
+                }
+            }
+        }
+        const mask = sealPCRs()
+        if mask == 0 return .Ok(.None)
+        const selection = tpm2.PCRSelection(mask) else problem {
+            return .Err(failed("policy pcr", problem))
+        }
+        const startedRead = self.chip.StartPolicy(false) else {
+            return .Ok(.None)
+        }
+        var session = startedRead
+        match self.runPolicy(&session, selection) {
+            Ok: {}
+            Err(problem): {
+                // The policy session is ended before failing.
+                discard self.chip.FlushContext(session.Handle)
+                return .Err(problem)
+            }
+        }
+        const unsealed = self.chip.UnsealWithPolicy(loaded, &session, pin)
+        // The session is used once.
+        discard self.chip.FlushContext(session.Handle)
+        match unsealed {
+            Ok(data): .Ok(.Some(data))
+            Err(problem): {
+                self.noteLockout(problem)
+                .Ok(.None)
+            }
+        }
+    }
+
+    // Loads a sealed object and unseals it with the PIN. A wrong PIN, a
+    // changed PCR state or an object that does not load is a plain "no".
+    fn tryUnseal(
+        &self,
+        pinFile String,
+        publicIn String,
+        privateIn String
+    ) Result<Option<own bytes.Bytes>, Fatal> {
+        const primary = self.ensurePrimary() else problem {
+            return .Err(problem)
+        }
+        const publicBlob = readFile(publicIn, 4096) else problem {
+            return .Err(problem)
+        }
+        const privateBlob = readFile(privateIn, 4096) else problem {
+            return .Err(problem)
+        }
+        const public = tpm2.ParsePublic(
+            publicBlob,
+            tpm2.Nothing()
+        ) else problem {
+            return .Err(failed("unmarshal pub", problem))
+        }
+        const loadedRead = self.chip.Load(primary, privateBlob, publicBlob)
+        const loaded = loadedRead else problem {
+            self.noteLockout(problem)
+            return .Ok(.None)
+        }
+        const pin = readFile(pinFile, 256) else problem {
+            // The object is unloaded before failing.
+            discard self.chip.FlushContext(loaded.Handle)
+            return .Err(problem)
+        }
+        match authorization(pin) {
+            Ok: {}
+            Err(problem): {
+                // See above.
+                discard self.chip.FlushContext(loaded.Handle)
+                return .Err(problem)
+            }
+        }
+        const unsealed = self.unsealLoaded(loaded, public, pin)
+        // The object is unloaded whatever the outcome.
+        discard self.chip.FlushContext(loaded.Handle)
+        const data = unsealed else problem {
+            return .Err(problem)
+        }
+        match data {
+            Some(value): {
+                if lengthOf(value) > 256 {
+                    return .Err(fatal("unseal output too large"))
+                }
+                .Ok(.Some(value))
+            }
+            None: .Ok(.None)
+        }
+    }
+
+    fn unseal(
+        &self,
+        pinFile String,
+        publicIn String,
+        privateIn String,
+        output String
+    ) Result<i32, Fatal> {
+        const data = self.tryUnseal(pinFile, publicIn, privateIn) else problem {
+            return .Err(problem)
+        }
+        match data {
+            Some(value): {
+                match writeSecret(output, value) {
+                    Ok: .Ok(0)
+                    Err(problem): .Err(problem)
+                }
+            }
+            None: {
+                if self.lockedOut {
+                    complain(
+                        "unseal refused, the TPM is locked out after too " +
+                        "many attempts"
+                    )
+                    return .Ok(lockoutExit())
+                }
+                .Err(fatal("unseal failed (wrong PIN or bad object)"))
+            }
+        }
+    }
+
+    fn verify(
+        &self,
+        pinFile String,
+        publicIn String,
+        privateIn String
+    ) Result<i32, Fatal> {
+        const data = self.tryUnseal(pinFile, publicIn, privateIn) else problem {
+            return .Err(problem)
+        }
+        match data {
+            Some(_): .Ok(0)
+            None: {
+                if self.lockedOut return .Ok(lockoutExit())
+                .Ok(1)
+            }
+        }
+    }
+
+    // Prints how many seconds remain before the TPM accepts another
+    // authorization, from its lockout counter, threshold and interval.
+    fn lockoutWait(&self) i32 {
+        const list = self.chip.Properties(lockoutCounterProperty(), 3) else {
+            return 1
+        }
+        const counter = propertyOr(list, lockoutCounterProperty())
+        const most = propertyOr(list, maxAuthFailProperty())
+        const interval = propertyOr(list, lockoutIntervalProperty())
+        var wait u64 = 0
+        if most > 0 && counter >= most {
+            wait = (counter - most + 1) * interval
+        }
+        say(decimal(wait))
+        0
+    }
+
+    fn exists(&self, index u64) bool {
+        match self.chip.NVReadPublic(index) {
+            Ok: true
+            Err(_): false
+        }
+    }
+
+    fn ensureIndex(
+        &self,
+        index u64,
+        size u64,
+        counter bool
+    ) Result<void, Fatal> {
+        if self.exists(index) return .Ok
+        match self.chip.NVDefineSpace(index, nvAttributes(counter), size) {
+            Ok: .Ok
+            Err(problem): .Err(failed("nv definespace", problem))
+        }
+    }
+
+    fn write(&self, index u64, data bytes.Bytes) Result<void, Fatal> {
+        match self.chip.NVWrite(index, data) {
+            Ok: .Ok
+            Err(problem): .Err(failed("nv write", problem))
+        }
+    }
+
+    // Reads the 16-byte lock record; any anomaly is none, read as locked.
+    fn readLock(&self) Option<own bytes.Bytes> {
+        if !self.exists(lockIndex()) return .None
+        const data = self.chip.NVRead(lockIndex(), lockSize()) else {
+            return .None
+        }
+        if lengthOf(data) < lockSize() return .None
+        .Some(data)
+    }
+
+    fn readCounter(&self) u64 {
+        if !self.exists(lockCounterIndex()) return 0
+        const data = self.chip.NVRead(lockCounterIndex(), 8) else {
+            return 0
+        }
+        if lengthOf(data) < 8 return 0
+        bigEndian(data, 8)
+    }
+
+    fn bumpCounter(&self) Result<void, Fatal> {
+        match self.ensureIndex(lockCounterIndex(), 8, true) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match self.chip.NVIncrement(lockCounterIndex()) {
+            Ok: .Ok
+            Err(problem): .Err(failed("nv increment", problem))
+        }
+    }
+
+    fn lockReport(&self) i32 {
+        var unlocked = false
+        var unlocks u64 = 0
+        match self.readLock() {
+            Some(record): {
+                unlocked = isUnlocked(record)
+                unlocks = littleEndian(record, 8)
+            }
+            None: {}
+        }
+        const hardware = self.readCounter()
+        var state = "locked"
+        if unlocked {
+            state = "unlocked"
+        }
+        say(
+            "state=" + state + " unlocks=" + decimal(unlocks) +
+            " hwcounter=" + decimal(hardware)
+        )
+        0
+    }
+
+    // Writes a fresh lock record and advances the hardware counter. For
+    // an unlock the counter moves first, so a failed counter leaves the
+    // lock untouched; a relock writes the safe state first.
+    fn writeLockState(&self, state u64, count u64) Result<i32, Fatal> {
+        match self.ensureIndex(lockIndex(), lockSize(), false) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const record = lockRecord(state, count) else problem {
+            return .Err(problem)
+        }
+        if state == stateUnlocked() {
+            match self.bumpCounter() {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            match self.write(lockIndex(), record) {
+                Ok: {
+                    return .Ok(0)
+                }
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+        }
+        match self.write(lockIndex(), record) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match self.bumpCounter() {
+            Ok: .Ok(0)
+            Err(problem): .Err(problem)
+        }
+    }
+
+    fn unlockCount(&self) u64 {
+        match self.readLock() {
+            Some(record): littleEndian(record, 8)
+            None: 0
+        }
+    }
+
+    fn verityIsOff(&self) bool {
+        if !self.exists(verityIndex()) return false
+        const data = self.chip.NVRead(verityIndex(), 1) else {
+            return false
+        }
+        if lengthOf(data) < 1 return false
+        const value = data.At(0) else {
+            return false
+        }
+        value == verityOff()
+    }
+
+    fn verityReport(&self) i32 {
+        if self.verityIsOff() {
+            say("verity=off")
+            return 0
+        }
+        say("verity=on")
+        0
+    }
+
+    fn verityWrite(&self, value u64) Result<i32, Fatal> {
+        match self.ensureIndex(verityIndex(), 1, false) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const opened = bytes.NewBuilder(1) else {
+            return .Err(fatal("out of memory"))
+        }
+        var builder = opened
+        // The builder holds one byte.
+        discard builder.WriteByte(value)
+        const data = builder.Finish() else {
+            return .Err(fatal("out of memory"))
+        }
+        match self.write(verityIndex(), data) {
+            Ok: .Ok(0)
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Prints SHA-256 of the name of the persistent primary: a stable
+    // fingerprint of this TPM's endorsement seed.
+    fn fingerprint(&self) Result<i32, Fatal> {
+        const primary = self.ensurePrimary() else problem {
+            return .Err(problem)
+        }
+        const public = self.chip.ReadPublic(primary) else problem {
+            return .Err(failed("readpublic", problem))
+        }
+        var hash = bytes.NewSha256()
+        // The name is a few dozen bytes.
+        discard hash.WriteBytes(public.Name)
+        const digest = hash.Finish() else {
+            return .Err(fatal("out of memory"))
+        }
+        say(texts.Hex(digest))
+        .Ok(0)
+    }
+
+    fn counterValue(&self, index u64) Result<u64, Fatal> {
+        const data = self.chip.NVRead(index, 8) else problem {
+            return .Err(failed("nv read", problem))
+        }
+        if lengthOf(data) < 8 return .Err(fatal("short counter"))
+        .Ok(bigEndian(data, 8))
+    }
+
+    fn counterDefine(&self) Result<i32, Fatal> {
+        var index = keyCounterFirst()
+        while index <= keyCounterLast() && self.exists(index) {
+            index += 1
+        }
+        if index > keyCounterLast() return .Err(fatal("no free counter index"))
+        match self.ensureIndex(index, 8, true) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match self.chip.NVIncrement(index) {
+            Ok: {}
+            Err(problem): {
+                return .Err(failed("nv increment", problem))
+            }
+        }
+        say("0x" + zeroPadded(texts.FormatUnsigned(index, 16), 8))
+        .Ok(0)
+    }
+
+    fn counterRead(&self, arguments texts.List) Result<i32, Fatal> {
+        if arguments.Len() < 2 {
+            return .Err(fatal("counter-read needs <index>"))
+        }
+        const argument = arguments.At(1)
+        const index = parseIndex(argument) else problem {
+            return .Err(problem)
+        }
+        if !self.exists(index) return .Err(fatal("no counter at " + argument))
+        const value = self.counterValue(index) else problem {
+            return .Err(problem)
+        }
+        say(decimal(value))
+        .Ok(0)
+    }
+
+    fn counterBump(&self, arguments texts.List) Result<i32, Fatal> {
+        if arguments.Len() < 2 {
+            return .Err(fatal("counter-bump needs <index>"))
+        }
+        const argument = arguments.At(1)
+        const index = parseIndex(argument) else problem {
+            return .Err(problem)
+        }
+        if !self.exists(index) return .Err(fatal("no counter at " + argument))
+        match self.chip.NVIncrement(index) {
+            Ok: {}
+            Err(problem): {
+                return .Err(failed("nv increment", problem))
+            }
+        }
+        const value = self.counterValue(index) else problem {
+            return .Err(problem)
+        }
+        say(decimal(value))
+        .Ok(0)
+    }
+
+    fn signCreate(
+        &self,
+        authFile String,
+        publicOut String,
+        privateOut String,
+        pointOut String
+    ) Result<i32, Fatal> {
+        const primary = self.ensurePrimary() else problem {
+            return .Err(problem)
+        }
+        const value = readFile(authFile, 256) else problem {
+            return .Err(problem)
+        }
+        match authorization(value) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const template = tpm2.SigningTemplate() else problem {
+            return .Err(failed("create(sign)", problem))
+        }
+        const created = self.chip.Create(
+            primary,
+            value,
+            tpm2.Nothing(),
+            template
+        ) else problem {
+            return .Err(failed("create(sign)", problem))
+        }
+        match writeSecret(publicOut, created.Public) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match writeSecret(privateOut, created.Private) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const public = tpm2.ParsePublic(
+            created.Public,
+            tpm2.Nothing()
+        ) else problem {
+            return .Err(failed("unmarshal pub", problem))
+        }
+        const x = pad32(public.X) else problem {
+            return .Err(problem)
+        }
+        const y = pad32(public.Y) else problem {
+            return .Err(problem)
+        }
+        const point = joined(x, y) else problem {
+            return .Err(problem)
+        }
+        match writeSecret(pointOut, point) {
+            Ok: .Ok(0)
+            Err(problem): .Err(problem)
+        }
+    }
+
+    fn sign(
+        &self,
+        authFile String,
+        publicIn String,
+        privateIn String,
+        digestFile String,
+        signatureOut String
+    ) Result<i32, Fatal> {
+        const primary = self.ensurePrimary() else problem {
+            return .Err(problem)
+        }
+        const publicBlob = readFile(publicIn, 4096) else problem {
+            return .Err(problem)
+        }
+        const privateBlob = readFile(privateIn, 4096) else problem {
+            return .Err(problem)
+        }
+        const loaded = self.chip.Load(
+            primary,
+            privateBlob,
+            publicBlob
+        ) else problem {
+            return .Err(failed("load(sign)", problem))
+        }
+        const signed = self.signLoaded(loaded.Handle, authFile, digestFile)
+        // The key is unloaded whatever the outcome.
+        discard self.chip.FlushContext(loaded.Handle)
+        const signature = signed else problem {
+            return .Err(problem)
+        }
+        match signature {
+            Some(parts): {
+                const r = pad32(parts.R) else problem {
+                    return .Err(problem)
+                }
+                const s = pad32(parts.S) else problem {
+                    return .Err(problem)
+                }
+                const whole = joined(r, s) else problem {
+                    return .Err(problem)
+                }
+                match writeSecret(signatureOut, whole) {
+                    Ok: .Ok(0)
+                    Err(problem): .Err(problem)
+                }
+            }
+            None: .Ok(lockoutExit())
+        }
+    }
+
+    fn signLoaded(
+        &self,
+        handle u64,
+        authFile String,
+        digestFile String
+    ) Result<Option<own tpm2.Signature>, Fatal> {
+        const value = readFile(authFile, 256) else problem {
+            return .Err(problem)
+        }
+        match authorization(value) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const digest = readFile(digestFile, 64) else problem {
+            return .Err(problem)
+        }
+        if lengthOf(digest) != 32 return .Err(fatal("digest must be 32 bytes"))
+        match self.chip.SignDigest(handle, value, digest) {
+            Ok(signature): .Ok(.Some(signature))
+            Err(problem): {
+                self.noteLockout(problem)
+                if self.lockedOut return .Ok(.None)
+                .Err(failed("sign", problem))
+            }
+        }
+    }
+
+    fn dispatch(
+        &self,
+        command String,
+        arguments texts.List
+    ) Result<i32, Fatal> {
+        if command == "ensure-primary" {
+            match self.ensurePrimary() {
+                Ok(_): {
+                    return .Ok(0)
+                }
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+        }
+        if command == "seal" || command == "unseal" || command == "verify" {
+            return self.dispatchSealed(command, arguments)
+        }
+        if command == "sign-create" || command == "sign" {
+            return self.dispatchSigning(command, arguments)
+        }
+        self.dispatchRecords(command, arguments)
+    }
+
+    fn dispatchSealed(
+        &self,
+        command String,
+        arguments texts.List
+    ) Result<i32, Fatal> {
+        if command == "seal" {
+            match need(
+                arguments,
+                5,
+                "seal needs <keyfile> <pinfile> <pub_out> <priv_out>"
+            ) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            return self.seal(
+                arguments.At(1),
+                arguments.At(2),
+                arguments.At(3),
+                arguments.At(4)
+            )
+        }
+        if command == "unseal" {
+            match need(
+                arguments,
+                5,
+                "unseal needs <pinfile> <pub> <priv> <out>"
+            ) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            return self.unseal(
+                arguments.At(1),
+                arguments.At(2),
+                arguments.At(3),
+                arguments.At(4)
+            )
+        }
+        if command == "verify" {
+            match need(
+                arguments,
+                4,
+                "verify needs <pinfile> <pub> <priv>"
+            ) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            return self.verify(
+                arguments.At(1),
+                arguments.At(2),
+                arguments.At(3)
+            )
+        }
+        .Err(fatal("unknown command: " + command))
+    }
+
+    fn dispatchSigning(
+        &self,
+        command String,
+        arguments texts.List
+    ) Result<i32, Fatal> {
+        if command == "sign-create" {
+            match need(
+                arguments,
+                5,
+                "sign-create needs <authfile> <pub_out> <priv_out> <point_out>"
+            ) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            return self.signCreate(
+                arguments.At(1),
+                arguments.At(2),
+                arguments.At(3),
+                arguments.At(4)
+            )
+        }
+        if command == "sign" {
+            match need(
+                arguments,
+                6,
+                "sign needs <authfile> <pub> <priv> <digestfile> <sig_out>"
+            ) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            return self.sign(
+                arguments.At(1),
+                arguments.At(2),
+                arguments.At(3),
+                arguments.At(4),
+                arguments.At(5)
+            )
+        }
+        .Err(fatal("unknown command: " + command))
+    }
+
+    fn dispatchDevice(
+        &self,
+        command String,
+        arguments texts.List
+    ) Result<i32, Fatal> {
+        if command == "verity-read" return .Ok(self.verityReport())
+        if command == "verity-set-off" return self.verityWrite(verityOff())
+        if command == "verity-set-on" return self.verityWrite(verityOn())
+        if command == "ek-fingerprint" return self.fingerprint()
+        if command == "counter-define" return self.counterDefine()
+        if command == "counter-read" {
+            return self.counterRead(arguments)
+        }
+        if command == "counter-bump" {
+            return self.counterBump(arguments)
+        }
+        .Err(fatal("unknown command: " + command))
+    }
+
+    fn dispatchRecords(
+        &self,
+        command String,
+        arguments texts.List
+    ) Result<i32, Fatal> {
+        if command == "lockout-wait" return .Ok(self.lockoutWait())
+        if command == "lock-read" return .Ok(self.lockReport())
+        if command == "lock-unlock" {
+            return self.writeLockState(stateUnlocked(), self.unlockCount() + 1)
+        }
+        if command == "lock-relock" {
+            return self.writeLockState(stateLocked(), self.unlockCount())
+        }
+        self.dispatchDevice(command, arguments)
+    }
+}
+
+fn propertyOr(list bytes.Bytes, property u64) u64 {
+    match tpm2.PropertyOf(list, property) {
+        Some(value): value
+        None: 0
+    }
+}
+
+// Reads a lock record fail-closed: the magic must match and the state
+// byte must be exactly the unlocked value.
+fn isUnlocked(record bytes.Bytes) bool {
+    const magic = record.Slice(0, 4) else {
+        return false
+    }
+    if !bytes.ConstantTimeEqual(magic, lockMagic()) return false
+    const state = record.At(4) else {
+        return false
+    }
+    state == stateUnlocked()
+}
+
+fn lockRecord(state u64, count u64) Result<own bytes.Bytes, Fatal> {
+    const opened = bytes.NewBuilder(lockSize()) else {
+        return .Err(fatal("out of memory"))
+    }
+    var builder = opened
+    // The builder holds the 16-byte record: magic, state, three zero
+    // bytes and the count, low byte first.
+    discard builder.Write(lockMagic())
+    // See above.
+    discard builder.WriteByte(state)
+    var index u64 = 0
+    while index < 3 {
+        // See above.
+        discard builder.WriteByte(0)
+        index += 1
+    }
+    var rest = count
+    index = 0
+    while index < 8 {
+        // See above.
+        discard builder.WriteByte(rest & 255)
+        rest = rest >> 8
+        index += 1
+    }
+    const record = builder.Finish() else {
+        return .Err(fatal("out of memory"))
+    }
+    .Ok(record)
+}
+
+fn need(arguments texts.List, count i32, message String) Result<void, Fatal> {
+    if arguments.Len() < count return .Err(fatal(message))
+    .Ok
+}
+
+fn zeroPadded(digits String, width u64) String {
+    var out = text.Copy(digits)
+    while text.ByteLen(out) < width {
+        out = "0" + out
+    }
+    out
+}
