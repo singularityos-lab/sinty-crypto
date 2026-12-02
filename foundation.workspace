@@ -1,0 +1,7 @@
+format foundation.workspace/v1
+member core core library
+member libsintykey libsintykey library
+member pam_sinty pam_sinty library
+member settings settings library
+member sintykey sintykey
+member sintykey-tpm sintykey-tpm

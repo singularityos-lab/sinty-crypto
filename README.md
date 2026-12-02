@@ -11,11 +11,11 @@ a login with, and the TPM throttles repeated wrong PINs.
 
 ## Components
 
-- `cmd/`: the `sintykey` command, the single place that handles key material:
+- `sintykey/`: the `sintykey` command, the single place that handles key material:
   provisioning, PIN checks and changes, recovery, security keys, the
   bootloader lock and the dm-verity toggle.
-- `tpm/`: `sintykey-tpm`, which seals and unseals the key in the TPM. See
-  [tpm/README.md](tpm/README.md).
+- `sintykey-tpm/`: `sintykey-tpm`, which seals and unseals the key in the TPM. See
+  [sintykey-tpm/README.md](sintykey-tpm/README.md).
 - `core/`: key generation, the recovery code and the software seal, shared by
   the command and the library.
 - `libsintykey/`: the same operations as a C library, `libsintykey.so.1` and

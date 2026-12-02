@@ -2,14 +2,14 @@ FOUNDATION ?= foundation
 FOUNDATIONC ?= foundationc
 PREFIX ?= /usr
 BUILD := $(CURDIR)/build
-PACKAGES := settings core tpm cmd libsintykey pam_sinty
+PACKAGES := settings core sintykey-tpm sintykey libsintykey pam_sinty
 
 .PHONY: all test lint install clean
 
 all:
 	mkdir -p $(BUILD)
-	cd cmd && $(FOUNDATION) build . -o $(BUILD)/sintykey
-	cd tpm && $(FOUNDATION) build . -o $(BUILD)/sintykey-tpm
+	cd sintykey && $(FOUNDATION) build . -o $(BUILD)/sintykey
+	cd sintykey-tpm && $(FOUNDATION) build . -o $(BUILD)/sintykey-tpm
 	cd libsintykey && $(FOUNDATION) check . && \
 		$(FOUNDATIONC) build-library . -o $(BUILD)/libsintykey-shared --kind shared && \
 		$(FOUNDATIONC) build-library . -o $(BUILD)/libsintykey-static --kind static --pic
@@ -18,7 +18,7 @@ all:
 
 test:
 	cd core && $(FOUNDATION) test .
-	cd cmd && $(FOUNDATION) test .
+	cd sintykey && $(FOUNDATION) test .
 
 lint:
 	for package in $(PACKAGES); do \
