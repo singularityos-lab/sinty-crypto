@@ -2,7 +2,7 @@ format foundation.lock/v1
 root sinty.key 1.0.0
 target linux
 package crypto 0.1.2 sha256:73e214238c73be259168b129bf51ae8c4cf19014cea6566144edcfbef7e03b9f registry foundation
-package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 edge crypto texts
 edge sinty.key crypto
 edge sinty.key texts

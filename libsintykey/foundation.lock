@@ -4,7 +4,7 @@ target linux
 native c sintykey 1 sha256:70179ef9173cb8e0265f7a4cf1fc44cd68433b7fb8eb5a014798c9f72345751a
 package crypto 0.1.2 sha256:73e214238c73be259168b129bf51ae8c4cf19014cea6566144edcfbef7e03b9f registry foundation
 package sinty.key 1.0.0 sha256:aa059bb893ab158420b08276a06a551d3a212b04256bd8ecfd7422383d380501 path ../core
-package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 edge crypto texts
 edge libsintykey sinty.key
 edge sinty.key crypto

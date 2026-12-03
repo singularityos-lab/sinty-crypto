@@ -3,10 +3,10 @@ root sintykey 1.0.0
 target linux
 package crypto 0.1.2 sha256:73e214238c73be259168b129bf51ae8c4cf19014cea6566144edcfbef7e03b9f registry foundation
 package fido2 0.1.0 sha256:20604b090530400f454c25337e9b72ccc2afd19882e036b103e1b31cdc48d95a registry foundation
-package linux 0.1.47 sha256:fbf467601626a819371e03d23f59be8d6836ff32996c0eed88f699c1cb352395 registry foundation
+package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
 package sinty.key 1.0.0 sha256:aa059bb893ab158420b08276a06a551d3a212b04256bd8ecfd7422383d380501 path ../core
 package sinty.keysettings 1.0.0 sha256:ee9677e1123af76037b6288f0b19d4ac7927aac93369aa6885055cdb15511218 path ../settings
-package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 edge crypto texts
 edge fido2 crypto
 edge fido2 linux
