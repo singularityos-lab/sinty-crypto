@@ -6,4 +6,4 @@ fcs strict
 source src
 test_source tests
 dependency crypto ^0.1.2 registry foundation
-dependency texts ^0.1.10 registry foundation
+dependency texts ^0.1.12 registry foundation

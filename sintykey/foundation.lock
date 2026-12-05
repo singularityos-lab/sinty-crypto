@@ -2,11 +2,11 @@ format foundation.lock/v1
 root sintykey 1.0.0
 target linux
 package crypto 0.1.2 sha256:73e214238c73be259168b129bf51ae8c4cf19014cea6566144edcfbef7e03b9f registry foundation
-package fido2 0.1.0 sha256:20604b090530400f454c25337e9b72ccc2afd19882e036b103e1b31cdc48d95a registry foundation
-package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
-package sinty.key 1.0.0 sha256:aa059bb893ab158420b08276a06a551d3a212b04256bd8ecfd7422383d380501 path ../core
+package fido2 0.1.1 sha256:82827b107e767a4f9d72ea2be938561ae7faceca7d8cdb1e16d62105d1a60c83 registry foundation
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
+package sinty.key 1.0.0 sha256:2876b679ae55032233275a1178326d69ffc8a30180de7deb6fe65b6590c49d41 path ../core
 package sinty.keysettings 1.0.0 sha256:ee9677e1123af76037b6288f0b19d4ac7927aac93369aa6885055cdb15511218 path ../settings
-package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
 edge crypto texts
 edge fido2 crypto
 edge fido2 linux

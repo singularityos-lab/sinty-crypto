@@ -2,11 +2,11 @@ format foundation.lock/v1
 root pam_sinty 1.0.0
 target linux
 native c pam_sinty - sha256:cc5967e118393474dd2039740332d90ac3cd98292cadd603fa15ea9b99bd323a
-package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
-package pam 0.1.0 sha256:a598c57671b79e652ddb02554f41de49c2bcf8125385ee8c84c9714ba7ffb80b registry foundation
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
+package pam 0.2.0 sha256:348ab6370f10f512c059b826bddee737fab75a60b4e3ef49e8766439bde7387b registry foundation
 package sinty.keysettings 1.0.0 sha256:ee9677e1123af76037b6288f0b19d4ac7927aac93369aa6885055cdb15511218 path ../settings
-package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
-package users 0.1.1 sha256:a858f816921036aaddb9c92054aef5f2d11e10126f7e0a249e7db9079697a44d registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package users 0.1.2 sha256:f7665909a37b0e3917282a6523f25e3e45736961b0c508815f2392302fb8b6e5 registry foundation
 edge linux texts
 edge pam texts
 edge pam_sinty linux
