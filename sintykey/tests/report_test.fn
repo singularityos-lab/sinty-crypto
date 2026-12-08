@@ -1,0 +1,36 @@
+package main
+
+import linux
+import std.env
+import std.fs
+
+fn scratchParent() String {
+    const found = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match found {
+        Some(value): value
+        None: "/tmp"
+    }
+}
+
+test "a failed device unlock leaves its reason for the greeter" {
+    const scratch = fs.CreateTempDirectory(scratchParent(), "sintykey-") else {
+        expect(false)
+        return
+    }
+    const target = scratch + "/atom/crypto-error.txt"
+    expect(deviceFailure(target, "no TPM answer") == 1)
+    const written = readFile(target, 4096) else {
+        expect(false)
+        return
+    }
+    const shown = written.Text() else {
+        expect(false)
+        return
+    }
+    expect(shown == "device key unlock failed: no TPM answer\n")
+    expect(succeeded(linux.RemovePath(target)))
+    expect(deviceFailure("", "no report asked") == 1)
+    expect(succeeded(fs.RemoveTree(scratch, 4096, 16)))
+}

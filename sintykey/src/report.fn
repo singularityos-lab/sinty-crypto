@@ -1,0 +1,19 @@
+package main
+
+import linux
+import std.bytes
+import std.path
+
+// Writes a world-readable report, making its directory when needed.
+fn writeReport(target String, value String) void {
+    // The directory may already be there.
+    discard linux.MakeDirectory(path.Parent(target), 493)
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.TruncateFlag() | linux.NoFollowFlag()
+    const descriptor = linux.OpenFile(target, flags, 420) else {
+        return
+    }
+    // A report that cannot be written is only a missing hint.
+    discard linux.WriteAll(descriptor, bytes.FromText(value))
+    linux.CloseDescriptor(descriptor)
+}

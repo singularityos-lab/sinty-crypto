@@ -43,16 +43,18 @@ struct Helped {
     Code i32
     // Holds standard output when it was kept.
     Output String
+    // Holds what the helper wrote to standard error.
+    Errors String
 }
 
 fn helped(parts texts.List, keepOutput bool) Helped {
-    if portable() return Helped { Code = -1 Output = "" }
+    if portable() return Helped { Code = -1 Output = "" Errors = "" }
     var tool = linux.NewTool(keysettings.TPMProgram(), argv(parts))
     tool.Timeout = tpmTimeout()
     tool.Split = true
     tool.Limit = 4096
     const ended = linux.RunTool(tool) else {
-        return Helped { Code = 127 Output = "" }
+        return Helped { Code = 127 Output = "" Errors = "" }
     }
     if ended.Errors != "" {
         // Standard error carries only the helper's diagnostics.
@@ -63,9 +65,13 @@ fn helped(parts texts.List, keepOutput bool) Helped {
         discard io.WriteStdoutText(ended.Output)
     }
     if ended.TimedOut || ended.Signal != 0 {
-        return Helped { Code = -1 Output = "" }
+        return Helped { Code = -1 Output = "" Errors = text.Copy(ended.Errors) }
     }
-    Helped { Code = ended.ExitCode Output = text.Copy(ended.Output) }
+    Helped {
+        Code = ended.ExitCode
+        Output = text.Copy(ended.Output)
+        Errors = text.Copy(ended.Errors)
+    }
 }
 
 // Runs the TPM helper with an explicit argument vector and returns its

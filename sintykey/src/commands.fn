@@ -410,7 +410,7 @@ fn readKey(path String) Result<own bytes.Bytes, Absent> {
     .Ok(read)
 }
 
-fn unsealDevice() Result<own bytes.Bytes, Absent> {
+fn unsealDevice() Result<own bytes.Bytes, String> {
     const paths = pathsOf(keysettings.StateDir(), "device")
     const output = keysettings.ScratchDir() + "/.out.device." + processID()
     if !writeSecret(paths.PIN, empty()) {}
@@ -419,24 +419,35 @@ fn unsealDevice() Result<own bytes.Bytes, Absent> {
     parts.Append(text.Copy(paths.Public))
     parts.Append(text.Copy(paths.Private))
     parts.Append(text.Copy(output))
-    const code = runTPM(parts)
+    const run = helped(parts, false)
     if !remove(paths.PIN) {}
-    if code == 0 {
+    if run.Code == 0 {
         const read = readKey(output)
         if !remove(output) {}
-        return read
+        match read {
+            Ok(opened): { return .Ok(opened) }
+            Err(_): {
+                return .Err("the opened device key is unreadable")
+            }
+        }
     }
     if !remove(output) {}
-    if !portable() return .Err(.Nothing)
+    if !portable() {
+        const reason = "the TPM did not open the device key (helper status " +
+            signed(i64.From(run.Code)) + ")"
+        if run.Errors == "" return .Err(reason)
+        return .Err(reason + "\n" + run.Errors)
+    }
     const kept = readKey(stateFile("device.key")) else {
-        return .Err(.Nothing)
+        return .Err("the device key is missing at the software tier")
     }
     writeStatus("guest", "1\n")
     .Ok(kept)
 }
 
 // Adds the DE key to the file system of the mount at boot, so its
-// encrypted directories open before anyone signs in.
+// encrypted directories open before anyone signs in. With --report, a
+// failure also leaves its reason in that file for the greeter.
 fn unlockDevice(arguments texts.List) Result<i32, Exit> {
     var mount = "/var"
     match flag(arguments, "--mount") {
@@ -445,30 +456,49 @@ fn unlockDevice(arguments texts.List) Result<i32, Exit> {
         }
         Err(_): {}
     }
-    const privateFlags = linux.ReadOnlyFlag() | linux.NoFollowFlag()
-    var sealed = empty()
-    match linux.OpenFile(stateFile("device.priv"), privateFlags, 0) {
-        Ok(descriptor): {
-            linux.CloseDescriptor(descriptor)
-            const opened = unsealDevice() else {
-                return .Ok(1)
-            }
-            sealed = opened
+    var report = ""
+    match flag(arguments, "--report") {
+        Ok(value): {
+            report = value
         }
-        Err(_): {
-            const read = readFile(stateFile("device.key"), keySize()) else {
-                return .Ok(0)
-            }
-            if lengthOf(read) != keySize() return .Ok(1)
-            sealed = read
-        }
+        Err(_): {}
     }
+    if text.ByteLen(mount) >= 512 return .Err(die("mount path too long"))
+    const sealed = deviceKey() else reason {
+        return .Ok(deviceFailure(report, reason))
+    }
+    if lengthOf(sealed) == 0 return .Ok(0)
     if portable() {
         writeStatus("portable", "1\n")
     }
-    if text.ByteLen(mount) >= 512 return .Err(die("mount path too long"))
     if addFscryptKey(mount, sealed) return .Ok(0)
-    .Ok(1)
+    .Ok(deviceFailure(report, "the device key could not be added to " + mount))
+}
+
+fn deviceKey() Result<own bytes.Bytes, String> {
+    const privateFlags = linux.ReadOnlyFlag() | linux.NoFollowFlag()
+    match linux.OpenFile(stateFile("device.priv"), privateFlags, 0) {
+        Ok(descriptor): {
+            linux.CloseDescriptor(descriptor)
+            return unsealDevice()
+        }
+        Err(_): {}
+    }
+    const read = readFile(stateFile("device.key"), keySize()) else {
+        return .Ok(empty())
+    }
+    if lengthOf(read) != keySize() {
+        return .Err("the device key file has the wrong size")
+    }
+    .Ok(read)
+}
+
+fn deviceFailure(report String, reason String) i32 {
+    note("device key unlock failed: " + reason)
+    if report != "" {
+        writeReport(report, "device key unlock failed: " + reason + "\n")
+    }
+    1
 }
 
 // Unseals under the old PIN and seals again under the new one, both on
