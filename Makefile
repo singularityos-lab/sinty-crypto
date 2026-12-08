@@ -33,7 +33,7 @@ install: all
 	install -Dm755 $(BUILD)/libsintykey-shared/lib/libsintykey.so.1 $(DESTDIR)$(PREFIX)/lib/libsintykey.so.1
 	ln -sf libsintykey.so.1 $(DESTDIR)$(PREFIX)/lib/libsintykey.so
 	install -Dm644 $(BUILD)/libsintykey-static/lib/libsintykey.a $(DESTDIR)$(PREFIX)/lib/libsintykey.a
-	install -Dm644 libsintykey/libsintykey.h $(DESTDIR)$(PREFIX)/include/libsintykey.h
+	install -Dm644 libsintykey/native/libsintykey.h $(DESTDIR)$(PREFIX)/include/libsintykey.h
 	install -Dm644 libsintykey/sintykey.vapi $(DESTDIR)$(PREFIX)/share/vala/vapi/sintykey.vapi
 
 clean:
