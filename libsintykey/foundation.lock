@@ -2,9 +2,9 @@ format foundation.lock/v1
 root libsintykey 1.0.0
 target linux
 native c sintykey 1 sha256:70179ef9173cb8e0265f7a4cf1fc44cd68433b7fb8eb5a014798c9f72345751a
-package crypto 0.1.2 sha256:73e214238c73be259168b129bf51ae8c4cf19014cea6566144edcfbef7e03b9f registry foundation
+package crypto 0.1.6 sha256:af394b949e7ef9a2b733c315a0b6885c4975d648450dcf87ee28ace3735d3842 registry foundation
 package sinty.key 1.0.0 sha256:2876b679ae55032233275a1178326d69ffc8a30180de7deb6fe65b6590c49d41 path ../core
-package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
 edge crypto texts
 edge libsintykey sinty.key
 edge sinty.key crypto
