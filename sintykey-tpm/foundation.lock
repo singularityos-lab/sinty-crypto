@@ -1,8 +1,8 @@
 format foundation.lock/v1
 root sinty.keytpm 1.0.0
 target linux
-package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
-package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package linux 0.2.20 sha256:887a0da74bf6ea129168806b16dbd9c2d13f0626cb306fba11c3186c1b7be5ba registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
 package tpm2 0.1.1 sha256:4ba30e0e2df97ffab9ec57d958a58417a919038211c594297d9a5d44159cdb5d registry foundation
 edge linux texts
 edge sinty.keytpm linux
